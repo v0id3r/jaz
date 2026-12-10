@@ -692,7 +692,7 @@ func TestLiveEffortTransparency(t *testing.T) {
 
 type livePrompt string
 
-func (p livePrompt) ACPPromptForContext(context.Context, string, string) (string, error) {
+func (p livePrompt) ACPPromptForContext(context.Context, string) (string, error) {
 	return string(p), nil
 }
 
