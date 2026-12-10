@@ -1,3 +1,4 @@
+/* global Response */
 import { createElement } from 'react'
 import { mock } from 'bun:test'
 import { renderToString } from 'react-dom/server'

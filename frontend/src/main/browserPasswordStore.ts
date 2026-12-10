@@ -93,7 +93,7 @@ export class BrowserPasswordStore {
 
   private unlockBuffer(encrypted: Buffer, options?: { allowLegacy?: boolean }): readonly BrowserPassword[] {
     let plaintext: string
-    let migratedFromLegacy = false
+    let migratedFromLegacy: boolean
     try {
       const opened = this.secrets.decryptBuffer(encrypted, options)
       plaintext = opened.plaintext
@@ -102,7 +102,7 @@ export class BrowserPasswordStore {
       if (error instanceof SecretStoreError) {
         throw error
       }
-      throw new Error('Saved passwords could not be unlocked. Check access to your system keychain.')
+      throw new Error('Saved passwords could not be unlocked. Check access to your system keychain.', { cause: error })
     }
     let records: BrowserPassword[]
     try {
@@ -134,7 +134,7 @@ export class BrowserPasswordStore {
       if (error instanceof SecretStoreError) {
         throw error
       }
-      throw new Error('The password change could not be saved.')
+      throw new Error('The password change could not be saved.', { cause: error })
     }
     try {
       writeFileSync(this.file + '.tmp', encrypted, { mode: 0o600 })

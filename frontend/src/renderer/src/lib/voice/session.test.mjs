@@ -86,6 +86,7 @@ async function fixture({ autoAck = true, history, lostResponse = false, rejected
     muted = false
     constructor() {
       super()
+      // eslint-disable-next-line @typescript-eslint/no-this-alias
       audio = this
     }
     play() {

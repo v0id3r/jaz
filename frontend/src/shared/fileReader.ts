@@ -72,12 +72,14 @@ export function resolveFileLink(value: string, documentPath?: string): FileRefer
 }
 
 export function localFileURLPath(address: string): string | null {
+  // eslint-disable-next-line no-control-regex
   if (!/^file:\/\//i.test(address) || /[\\\u0000-\u001f]/.test(address)) return null
   if (/%(?:2f|5c)/i.test(address.split(/[?#]/, 1)[0])) return null
   try {
     const url = new URL(address)
     if (url.hostname) return null
     const path = decodeURIComponent(url.pathname)
+    // eslint-disable-next-line no-control-regex
     if (!path.startsWith('/') || path.startsWith('//') || /[\u0000-\u001f]/.test(path)) return null
     return path.replace(/^\/(?=[a-z]:\/)/i, '')
   } catch {

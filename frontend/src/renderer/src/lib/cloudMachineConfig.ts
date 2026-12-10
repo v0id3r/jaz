@@ -1,6 +1,7 @@
 import type { FolderAccessMode, MachineFolderGrant } from './api/serverTypes'
 
 const STORAGE_KEY_PREFIX = 'jaz.cloud.machineConfig.'
+// eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 
 export type CommandShellKind = 'posix' | 'powershell'

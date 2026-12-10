@@ -57,7 +57,7 @@ import { exerciseConnectionSecurity } from './connection-security'
 import { exerciseBrowserVisibility } from './browser-visibility'
 import { exerciseRepoStatus } from './repo-status'
 import { exerciseBrowserStartup } from './browser-startup'
-import { apiBaseUrl, apiWebSocket, setApiAuthToken, setApiBaseUrl } from '@/lib/api/client'
+import { apiWebSocket, setApiAuthToken, setApiBaseUrl } from '@/lib/api/client'
 import type { DictationEvent } from '@shared/dictation'
 
 declare global {
