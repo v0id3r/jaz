@@ -14,6 +14,7 @@ import {
   useState,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { isMacDesktop } from '@/lib/clientRuntime'
 import { layoutRect, layoutViewport } from '@/lib/dom/zoom'
 import { botsQuery } from '@/lib/api/bots'
 import { searchThreads } from '@/lib/api/search'
@@ -529,7 +530,7 @@ export function useMentionInput({
           return true
         }
       }
-      backspaceFallback.schedule(e)
+      if (isMacDesktop) backspaceFallback.schedule(e)
     }
     return false
   }
