@@ -110,7 +110,7 @@ function NewSessionPage() {
     }
     setCreating(true)
     try {
-      const input = controls.sessionConfig({ directory, worktree, canvas }, text?.trim() || undefined)
+      const input = controls.sessionConfig({ directory, worktree, canvas })
       if (text === undefined) {
         const session = await createSession(input)
         invalidateSessionLists(queryClient, { session: session.id })

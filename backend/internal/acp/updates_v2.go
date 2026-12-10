@@ -108,7 +108,12 @@ func (m *Manager) applyJobUpdateV2(job *jobState, raw json.RawMessage) {
 			currentTitle = job.Title
 			title = nextTitle
 		}
-		if prompt, ok := suggestedPrompt(event.Meta); ok && prompt != job.suggestedPrompt {
+	case acpv2.PromptSuggestionsSessionUpdate:
+		prompt := ""
+		if len(event.Suggestions) > 0 {
+			prompt = strings.TrimSpace(acpv2.TextFromContent(event.Suggestions[0].Prompt))
+		}
+		if prompt != job.suggestedPrompt {
 			job.suggestedPrompt = prompt
 			publishACP = true
 		}

@@ -287,6 +287,42 @@ func TestV2SimpleTurn(t *testing.T) {
 	}
 }
 
+// A v2 agent predicts the next prompt only for a client that advertised
+// session.promptSuggestions; the prediction shows until the next turn
+// withdraws it.
+func TestV2PromptSuggestion(t *testing.T) {
+	store, err := jsonstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := newV2TestManager(t, store, nil)
+	manager.Events = sessionevents.New()
+	spawned := spawnV2Session(t, manager, "v2-suggest")
+	defer func() { _, _ = manager.Cancel(context.Background(), spawned.SessionID) }()
+	shown := func() string {
+		events, err := store.LoadSessionEvents(spawned.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range slices.Backward(events) {
+			if event.ACP != nil {
+				return event.ACP.SuggestedPrompt
+			}
+		}
+		return ""
+	}
+
+	sendV2(t, manager, spawned.Slug, "suggest a next step")
+	waitTurnV2(t, manager, spawned.SessionID)
+	waitForV2Job(t, 5*time.Second, func() bool { return shown() == "run the tests" })
+
+	sendV2(t, manager, spawned.Slug, "say hello")
+	waitTurnV2(t, manager, spawned.SessionID)
+	if got := shown(); got != "" {
+		t.Fatalf("suggestion after the next turn = %q, want it withdrawn", got)
+	}
+}
+
 // A v2 agent that advertises HTTP MCP support gets the session's HTTP MCP
 // servers: the v2 initialize capabilities read as the v1 shape.
 func TestV2SessionGetsHTTPMCPServers(t *testing.T) {

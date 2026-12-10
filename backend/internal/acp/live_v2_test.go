@@ -176,6 +176,10 @@ func TestLiveV2Scenarios(t *testing.T) {
 	if agent == AgentClaude && title == "" {
 		t.Errorf("[%s] claude returned no session title", label)
 	}
+	// Jaz writes thread titles with a utility prompt on its own connection.
+	if text, err := manager.RunUtilityPrompt(ctx, UtilityPromptRequest{ACPAgent: agent, Directory: cwd, Message: "Reply with exactly: utility-ok", Timeout: 2 * time.Minute}); err != nil || !strings.Contains(text, "utility-ok") {
+		t.Errorf("[%s] utility prompt = %q, %v", label, text, err)
+	}
 	// The turn's prepareModeForTurn sets the agent's baseline mode through the
 	// mode config option; Codex left in its default mode sandboxes every
 	// command into bwrap failures.
@@ -184,6 +188,20 @@ func TestLiveV2Scenarios(t *testing.T) {
 			if got := liveConfigOptionValue(manager, spawned.SessionID, "mode"); got != want {
 				t.Errorf("[%s] mode after the first turn = %q, want %s", label, got, want)
 			}
+		}
+	}
+
+	// Claude and Codex predict the next prompt after a turn of real work (none
+	// after a canned reply); the next turn withdraws it, so it is read here.
+	if agent == AgentClaude || agent == AgentCodex {
+		turn("suggest", "Create greet.py with a function greet(name) that returns 'Hello, <name>!'")
+		suggestion := ""
+		for deadline := time.Now().Add(40 * time.Second); suggestion == "" && time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			suggestion = manager.jobByID(spawned.SessionID).eventView().SuggestedPrompt
+		}
+		t.Logf("[%s] suggested prompt: %q", label, suggestion)
+		if suggestion == "" {
+			t.Errorf("[%s] no prompt suggestion after a coding turn", label)
 		}
 	}
 
