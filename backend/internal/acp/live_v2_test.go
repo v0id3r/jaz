@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
 	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // liveMCPStore is a mutable MCP server list for the live probe.

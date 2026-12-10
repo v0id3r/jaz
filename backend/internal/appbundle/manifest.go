@@ -12,13 +12,13 @@ const (
 	KindArtifact = "artifact"
 	KindDocument = "document"
 
-	MaxBundleBytes int64 = 25 << 20 // 25 MiB uncompressed total
-	MaxFileBytes   int64 = 10 << 20 // 10 MiB per file
-	MaxFileCount         = 200
-	MaxTitleRunes        = 200
-	MaxDescRunes         = 2000
-	MaxAllowedTools      = 50
-	MaxCapabilities      = 32
+	MaxBundleBytes  int64 = 25 << 20 // 25 MiB uncompressed total
+	MaxFileBytes    int64 = 10 << 20 // 10 MiB per file
+	MaxFileCount          = 200
+	MaxTitleRunes         = 200
+	MaxDescRunes          = 2000
+	MaxAllowedTools       = 50
+	MaxCapabilities       = 32
 
 	CapStoragePersonal    = "storage:personal"
 	CapStorageShared      = "storage:shared"

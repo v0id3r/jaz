@@ -30,6 +30,9 @@ type Config struct {
 	// endpoints only through mesh tunnels, as the session their certificate
 	// names; the backend key does not admit them.
 	MeshNetworks []netip.Prefix
+	// TrustedProxies are reverse proxies whose X-Forwarded-Host and -Proto
+	// name the public URL of Jaz, as loopback ones do.
+	TrustedProxies []netip.Prefix
 }
 
 type URLs struct {

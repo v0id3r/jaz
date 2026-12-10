@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -34,9 +37,29 @@ func QueryBool(r *http.Request, name string) (bool, error) {
 	return b, nil
 }
 
+type trustedProxiesKey struct{}
+
+// WithTrustedProxies names the networks whose forwarded host and scheme
+// RequestBaseURL believes besides loopback.
+func WithTrustedProxies(ctx context.Context, networks []netip.Prefix) context.Context {
+	return context.WithValue(ctx, trustedProxiesKey{}, networks)
+}
+
+func trustedProxyRequest(r *http.Request) bool {
+	if LoopbackRequest(r) {
+		return true
+	}
+	addr, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	networks, _ := r.Context().Value(trustedProxiesKey{}).([]netip.Prefix)
+	return slices.ContainsFunc(networks, func(network netip.Prefix) bool { return network.Contains(addr.Addr().Unmap()) })
+}
+
 func RequestBaseURL(r *http.Request) string {
 	var host, proto string
-	if LoopbackRequest(r) {
+	if trustedProxyRequest(r) {
 		host = firstHeaderValue(r.Header.Get("X-Forwarded-Host"))
 		proto = strings.ToLower(firstHeaderValue(r.Header.Get("X-Forwarded-Proto")))
 	}

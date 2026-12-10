@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1079,6 +1080,49 @@ func TestMCPAuthorizeClientsUsePublicCallbackAndReturnAuthURL(t *testing.T) {
 				t.Fatalf("authorize response = %#v", got)
 			}
 		})
+	}
+}
+
+func TestMCPAuthorizeTrustsForwardedHostOnlyFromTrustedProxies(t *testing.T) {
+	store, err := sqlitestore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	server, err := store.CreateMCPServer(mcpconfig.ServerInput{
+		Name:    "Notion",
+		URL:     "https://mcp.notion.com/mcp",
+		Enabled: true,
+		OAuth:   mcpconfig.OAuthConfig{Issuer: "https://auth.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &recordingMCPRuntime{ServerReader: store}
+	handler := (&Server{
+		ModelCatalog: modelcatalog.NewService(nil),
+		Store:        store,
+		MCP:          runtime,
+		ServerConfig: serverconfig.Config{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.5/32")}},
+	}).Handler()
+
+	for remote, want := range map[string]string{
+		"10.0.0.5:4321": "https://jaz.example.com/v1/mcp/oauth/callback",
+		"10.0.0.6:4321": "http://internal:5299/v1/mcp/oauth/callback",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://internal:5299/v1/mcp/servers/"+server.ID+"/authorize", nil)
+		req.RemoteAddr = remote
+		req.Header.Set(clientPlatformHeader, "browser")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "jaz.example.com")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("authorize from %s status = %d, body = %s", remote, res.Code, res.Body.String())
+		}
+		if runtime.options.RedirectURL != want {
+			t.Fatalf("redirect url from %s = %q, want %q", remote, runtime.options.RedirectURL, want)
+		}
 	}
 }
 

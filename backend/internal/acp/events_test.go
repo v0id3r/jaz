@@ -13,8 +13,8 @@ import (
 	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 	"github.com/gluonfield/jaz/backend/internal/storage"
 	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
-	"github.com/google/uuid"
 	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/google/uuid"
 )
 
 func TestPermissionIDsRemainUniqueAcrossManagerLifetimes(t *testing.T) {

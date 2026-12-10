@@ -221,6 +221,7 @@ func parseServeConfig(args serveArgs) (serverconfig.Config, error) {
 	previewURLTemplate := fs.String("preview-url-template", "", "isolated preview origin URL containing {id}")
 	agentURL := fs.String("agent-url", "", "Jaz URL for sandboxed agents outside this network namespace")
 	agentNetworks := fs.String("agent-networks", "", "comma-separated CIDRs sandboxed agents connect from")
+	trustedProxies := fs.String("trusted-proxies", "", "comma-separated CIDRs of reverse proxies whose X-Forwarded-Host and -Proto are trusted")
 	if err := fs.Parse(args.Args); err != nil {
 		return serverconfig.Config{}, err
 	}
@@ -236,17 +237,29 @@ func parseServeConfig(args serveArgs) (serverconfig.Config, error) {
 	}
 	cfg.PreviewURLTemplate = strings.TrimSpace(*previewURLTemplate)
 	cfg.AgentURL = strings.TrimSpace(*agentURL)
-	for _, network := range strings.Split(*agentNetworks, ",") {
+	var err error
+	if cfg.AgentNetworks, err = parseNetworks("agent-networks", *agentNetworks); err != nil {
+		return serverconfig.Config{}, err
+	}
+	if cfg.TrustedProxies, err = parseNetworks("trusted-proxies", *trustedProxies); err != nil {
+		return serverconfig.Config{}, err
+	}
+	return cfg, nil
+}
+
+func parseNetworks(flag, raw string) ([]netip.Prefix, error) {
+	var networks []netip.Prefix
+	for _, network := range strings.Split(raw, ",") {
 		if network = strings.TrimSpace(network); network == "" {
 			continue
 		}
 		prefix, err := netip.ParsePrefix(network)
 		if err != nil {
-			return serverconfig.Config{}, fmt.Errorf("--agent-networks: %w", err)
+			return nil, fmt.Errorf("--%s: %w", flag, err)
 		}
-		cfg.AgentNetworks = append(cfg.AgentNetworks, prefix)
+		networks = append(networks, prefix)
 	}
-	return cfg, nil
+	return networks, nil
 }
 
 func newMemoryService(cfg app.Config, memory *jazmem.Memory, store *sqlitestore.Store, logger *log.Logger, urls serverconfig.URLs) *memoryservice.Service {

@@ -53,7 +53,6 @@ func TestPromptSuggestionsOnlyWhereSomeoneWrites(t *testing.T) {
 	}
 }
 
-
 func TestIdleCompactionDisabledForClaudeOnly(t *testing.T) {
 	opened, _ := sessionPromptSuggestionOptions(t, acp.AgentClaude, storage.SourceBot)
 	for method, options := range opened {

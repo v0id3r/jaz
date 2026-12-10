@@ -8,6 +8,7 @@ import (
 	"github.com/gluonfield/jaz/backend/internal/api"
 	"github.com/gluonfield/jaz/backend/internal/buildinfo"
 	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
 	"github.com/gluonfield/jaz/backend/internal/serverconfig"
 	"github.com/gluonfield/jaz/backend/internal/storage"
 )
@@ -85,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/jazmem/", http.StripPrefix("/jazmem", s.memoryAPIHandler()))
 	authed := withCORS(withGzip(s.withAuth(s.withWorkspaceRequests(s.routeWorkspace(mux)))), append([]string{serverconfig.ClientBaseURL(s.ServerConfig)}, s.ServerConfig.AllowedOrigins...)...)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(httpapi.WithTrustedProxies(r.Context(), s.ServerConfig.TrustedProxies))
 		for _, route := range s.PublicRoutes {
 			if route.Match(r) {
 				s.withWorkspaceRequests(route.Handler).ServeHTTP(w, r)

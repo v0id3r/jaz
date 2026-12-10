@@ -7,11 +7,11 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/pressly/goose/v3"
 	configloader "github.com/gluonfield/jaz/backend/internal/config"
 	"github.com/gluonfield/jaz/backend/internal/deviceauth"
 	"github.com/gluonfield/jaz/backend/internal/storage"
 	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/pressly/goose/v3"
 )
 
 type devicesArgs struct {
