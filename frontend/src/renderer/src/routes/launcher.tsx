@@ -136,7 +136,7 @@ function LauncherPage() {
     setSending(true)
     setError('')
     try {
-      const session = await createSession(controls.sessionConfig({ directory, worktree: workspace.worktree }, text))
+      const session = await createSession(controls.sessionConfig({ directory, worktree: workspace.worktree }))
       const uploaded = await Promise.all(
         shots.map(async (shot) =>
           uploadSessionAttachment(session.id, await dataURLToFile(shot.dataUrl, 'screenshot.png')),

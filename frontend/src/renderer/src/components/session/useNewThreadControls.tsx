@@ -95,8 +95,7 @@ export function useNewThreadControls() {
     effortOptions,
     // The launched config IS the resolved config shown in the UI — same model,
     // provider, and clamped effort — so display and launch cannot diverge.
-    sessionConfig: (extra: { directory: string; worktree: boolean; canvas?: boolean }, title?: string): CreateSessionInput => ({
-      ...(title ? { title } : {}),
+    sessionConfig: (extra: { directory: string; worktree: boolean; canvas?: boolean }): CreateSessionInput => ({
       runtime: 'acp',
       agent: runtime,
       directory: extra.directory,
