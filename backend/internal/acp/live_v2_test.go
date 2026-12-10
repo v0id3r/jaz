@@ -176,6 +176,10 @@ func TestLiveV2Scenarios(t *testing.T) {
 	if agent == AgentClaude && title == "" {
 		t.Errorf("[%s] claude returned no session title", label)
 	}
+	// Jaz writes thread titles with a utility prompt on its own connection.
+	if text, err := manager.RunUtilityPrompt(ctx, UtilityPromptRequest{ACPAgent: agent, Directory: cwd, Message: "Reply with exactly: utility-ok", Timeout: 2 * time.Minute}); err != nil || !strings.Contains(text, "utility-ok") {
+		t.Errorf("[%s] utility prompt = %q, %v", label, text, err)
+	}
 	// The turn's prepareModeForTurn sets the agent's baseline mode through the
 	// mode config option; Codex left in its default mode sandboxes every
 	// command into bwrap failures.
