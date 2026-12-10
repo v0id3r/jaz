@@ -1,11 +1,11 @@
 {
   "adapters": {
     "codex": {
-      "version": "2.12.0-jaz.1",
+      "version": "2.13.0-jaz.1",
       "assets": {
         "linux-arm64": {
-          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.12.0-jaz.1/codex-acp-app-server-2.12.0-jaz.1-linux-arm64.tar.gz",
-          "sha256": "2017f3ae530de919aa47c5d49f2d1b574e9cd180f6c1b6142694a6de26820c53",
+          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.13.0-jaz.1/codex-acp-app-server-2.13.0-jaz.1-linux-arm64.tar.gz",
+          "sha256": "6b966a0aec6c2b7c0931039944a693b01d57ada982bec6ffb52fa52ae1b6f365",
           "binary": "codex-acp",
           "env": {
             "CODEX_PATH": "codex-runtime/aarch64-unknown-linux-musl/bin/codex",
@@ -13,8 +13,8 @@
           }
         },
         "linux-x64": {
-          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.12.0-jaz.1/codex-acp-app-server-2.12.0-jaz.1-linux-x64.tar.gz",
-          "sha256": "678a4ad15e6fe4e00a8f40e6c6860c6e540181b5e30327dc6b29c068b230dce7",
+          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.13.0-jaz.1/codex-acp-app-server-2.13.0-jaz.1-linux-x64.tar.gz",
+          "sha256": "900917185c5bea0c365ac8af64f835b1efa373dc2500d537cf3fc105b63753b1",
           "binary": "codex-acp",
           "env": {
             "CODEX_PATH": "codex-runtime/x86_64-unknown-linux-musl/bin/codex",
@@ -22,8 +22,8 @@
           }
         },
         "win32-arm64": {
-          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.12.0-jaz.1/codex-acp-app-server-2.12.0-jaz.1-win32-arm64.tar.gz",
-          "sha256": "5c26f8f8895af7978bf4ecdf060554101eeb07f948b9a6bae1a97d373165282c",
+          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.13.0-jaz.1/codex-acp-app-server-2.13.0-jaz.1-win32-arm64.tar.gz",
+          "sha256": "163f2470c807aba5945f4e92844d8aa0adbb40b306f6fdec2c81da5d5fdd4317",
           "binary": "codex-acp.exe",
           "env": {
             "CODEX_PATH": "codex-runtime/aarch64-pc-windows-msvc/bin/codex.exe",
@@ -31,8 +31,8 @@
           }
         },
         "win32-x64": {
-          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.12.0-jaz.1/codex-acp-app-server-2.12.0-jaz.1-win32-x64.tar.gz",
-          "sha256": "3110b5446725461f54e4a167f9545e38790e03e7b1531dec74a00beeda96b3e9",
+          "url": "https://github.com/v0id3r/codex-acp-app-server/releases/download/v2.13.0-jaz.1/codex-acp-app-server-2.13.0-jaz.1-win32-x64.tar.gz",
+          "sha256": "534da9680f8cfe37e588cd3f309c52b9b0a29ebe71e066441e07f5dd9e3e901c",
           "binary": "codex-acp.exe",
           "env": {
             "CODEX_PATH": "codex-runtime/x86_64-pc-windows-msvc/bin/codex.exe",
@@ -77,11 +77,11 @@
       }
     },
     "claude": {
-      "version": "0.112.0-jaz.1",
+      "version": "0.116.0-jaz.1",
       "assets": {
         "linux-x64": {
-          "url": "https://github.com/v0id3r/claude-agent-acp/releases/download/v0.112.0-jaz.1/claude-agent-acp-0.112.0-jaz.1-linux-x64.tar.gz",
-          "sha256": "9260270e7df1d443343511823b5014ac0adc87cc165dfcad88c87e385bc9290e",
+          "url": "https://github.com/v0id3r/claude-agent-acp/releases/download/v0.116.0-jaz.1/claude-agent-acp-0.116.0-jaz.1-linux-x64.tar.gz",
+          "sha256": "d38a05d95b6bdf92f9400249b4f1e93accaf697254d3814949bac6e90da3e738",
           "binary": "claude-agent-acp",
           "env": {
             "CLAUDE_CODE_EXECUTABLE": "claude"
