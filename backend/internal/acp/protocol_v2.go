@@ -92,6 +92,7 @@ func v2InitializeRequest() acpv2.InitializeRequest {
 		Info:            acpv2.Implementation{Name: "jaz", Title: "Jaz", Version: "0.1.0"},
 		Capabilities: &acpv2.ClientCapabilities{
 			Elicitation: &acpv2.ElicitationCapabilities{Form: &acpv2.ElicitationFormCapabilities{}},
+			Session:     &acpv2.ClientSessionCapabilities{PromptSuggestions: &acpv2.PromptSuggestionsCapabilities{}},
 			Meta:        map[string]any{"jaz.dev/widget": map[string]any{"version": 1}},
 		},
 	}

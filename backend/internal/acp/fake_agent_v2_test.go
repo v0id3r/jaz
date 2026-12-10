@@ -17,7 +17,9 @@ import (
 // re-execute as a subprocess. Behaviors key off the prompt text: "tool" runs
 // a tool call upsert, "background" reports background work across the turn,
 // "subagent" announces a child session, "fail" ends the turn with an error,
-// "hold" keeps the turn running until a steer or cancel arrives.
+// "hold" keeps the turn running until a steer or cancel arrives, "suggest"
+// predicts the next prompt after the turn, as Claude's adapter does for a
+// client that advertised session.promptSuggestions.
 func TestFakeACPAgentV2Process(t *testing.T) {
 	if os.Getenv("JAZ_FAKE_ACP_V2_AGENT") != "1" {
 		return
@@ -109,6 +111,7 @@ func TestFakeACPAgentV2Process(t *testing.T) {
 	}
 
 	var heldPrompt bool
+	var takesSuggestions, suggested bool
 	var heldTerminal bool
 	for {
 		msg, err := conn.Receive(ctx)
@@ -125,8 +128,14 @@ func TestFakeACPAgentV2Process(t *testing.T) {
 		case "initialize":
 			var req struct {
 				ProtocolVersion int `json:"protocolVersion"`
+				Capabilities    struct {
+					Session struct {
+						PromptSuggestions json.RawMessage `json:"promptSuggestions"`
+					} `json:"session"`
+				} `json:"capabilities"`
 			}
 			_ = json.Unmarshal(msg.Params, &req)
+			takesSuggestions = len(req.Capabilities.Session.PromptSuggestions) > 0 && string(req.Capabilities.Session.PromptSuggestions) != "null"
 			if req.ProtocolVersion < 2 || declineV2 {
 				// A v1-only agent: answer v1 shapes so the manager's fallback works.
 				answer(*msg.ID, map[string]any{
@@ -266,6 +275,10 @@ func TestFakeACPAgentV2Process(t *testing.T) {
 				continue
 			}
 			answer(*msg.ID, map[string]any{"messageId": "user-1"})
+			if suggested {
+				notify(map[string]any{"sessionUpdate": "prompt_suggestions_update", "suggestions": []any{}})
+				suggested = false
+			}
 			switch {
 			case strings.Contains(message, "cancellable-tool"):
 				state(map[string]any{"state": "running", "background": []any{}})
@@ -535,6 +548,12 @@ func TestFakeACPAgentV2Process(t *testing.T) {
 				text("a1", "world")
 				notify(map[string]any{"sessionUpdate": "usage_update", "used": 10, "size": 1000})
 				state(map[string]any{"state": "idle", "stopReason": "end_turn", "background": []any{}})
+				if strings.Contains(message, "suggest") && takesSuggestions {
+					notify(map[string]any{"sessionUpdate": "prompt_suggestions_update", "suggestions": []any{
+						map[string]any{"prompt": []any{map[string]any{"type": "text", "text": "run the tests"}}},
+					}})
+					suggested = true
+				}
 			}
 		default:
 			resp, _ := jsonrpc.NewErrorResponse(*msg.ID, jsonrpc.MethodNotFound(msg.Method))

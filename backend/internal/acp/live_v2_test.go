@@ -191,6 +191,20 @@ func TestLiveV2Scenarios(t *testing.T) {
 		}
 	}
 
+	// Claude and Codex predict the next prompt after a turn of real work (none
+	// after a canned reply); the next turn withdraws it, so it is read here.
+	if agent == AgentClaude || agent == AgentCodex {
+		turn("suggest", "Create greet.py with a function greet(name) that returns 'Hello, <name>!'")
+		suggestion := ""
+		for deadline := time.Now().Add(40 * time.Second); suggestion == "" && time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			suggestion = manager.jobByID(spawned.SessionID).eventView().SuggestedPrompt
+		}
+		t.Logf("[%s] suggested prompt: %q", label, suggestion)
+		if suggestion == "" {
+			t.Errorf("[%s] no prompt suggestion after a coding turn", label)
+		}
+	}
+
 	tool := turn("tool", "Run this exact shell command with your shell tool: echo jaz-live-check. Then reply with exactly: done")
 	if tool.State != StateIdle {
 		t.Errorf("[%s] tool turn state: %s (%s)", label, tool.State, tool.Error)
