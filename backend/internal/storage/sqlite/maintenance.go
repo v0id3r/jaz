@@ -6,15 +6,19 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	swarmdb "github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/swarm"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
 )
 
 func (s *Store) resetStaleRunningThreads() error {
-	return threaddb.New(s.db).ResetRunningThreads(context.Background(), threaddb.ResetRunningThreadsParams{
-		Status:        storage.StatusInterrupted,
-		RunningStatus: storage.StatusRunning,
-	})
+	ctx := context.Background()
+	if err := threaddb.New(s.db).ResetRunningThreads(ctx, threaddb.ResetRunningThreadsParams{
+		Status: storage.StatusInterrupted, RunningStatus: storage.StatusRunning,
+	}); err != nil {
+		return err
+	}
+	return swarmdb.New(s.db).RecoverStagedWorkers(ctx)
 }
 
 func (s *Store) backfillMissingThreadErrors() error {

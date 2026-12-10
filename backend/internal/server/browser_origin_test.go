@@ -6,12 +6,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gluonfield/jaz/backend/internal/browsercontrol"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	browserapi "github.com/gluonfield/jaz/backend/internal/httpapi/browser"
+	"github.com/gluonfield/jaz/backend/internal/settings"
+	sqlite "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 	"github.com/gorilla/websocket"
-	"github.com/wins/jaz/backend/internal/browsercontrol"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	browserapi "github.com/wins/jaz/backend/internal/httpapi/browser"
-	"github.com/wins/jaz/backend/internal/settings"
-	sqlite "github.com/wins/jaz/backend/internal/storage/sqlite"
 )
 
 func TestPackagedBrowserOriginPreservesAuthentication(t *testing.T) {
@@ -44,6 +44,7 @@ func TestPackagedBrowserOriginPreservesAuthentication(t *testing.T) {
 		{"packaged desktop", "file://", device.Token, http.StatusSwitchingProtocols},
 		{"missing credential", "file://", "", http.StatusUnauthorized},
 		{"invalid credential", "file://", "invalid", http.StatusUnauthorized},
+		{"null origin rejected", "null", device.Token, http.StatusForbidden},
 		{"untrusted website", "https://untrusted.example", device.Token, http.StatusForbidden},
 		{"file host", "file://untrusted.example", device.Token, http.StatusForbidden},
 	} {

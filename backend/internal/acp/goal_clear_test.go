@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/agent"
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessiongoal"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/agent"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessiongoal"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 type goalRunner struct {
@@ -103,13 +103,13 @@ func TestClearGoalLetsRunningResponseFinish(t *testing.T) {
 }
 
 func TestGoalPromptUsesJazTools(t *testing.T) {
-	prompt := goalPromptMessage("do the work", true)
+	prompt := freezeTurnPrompt(SendRequest{Message: "do the work", GoalRequested: true}, nil, nil).Input.Text
 	for _, required := range []string{"create_goal", "do the work", "user explicitly provided", "Never estimate or invent one", "does not interrupt a turn already in progress"} {
 		if !strings.Contains(prompt, required) {
 			t.Fatalf("goal prompt message missing %q: %q", required, prompt)
 		}
 	}
-	if got := goalPromptMessage("do the work", false); got != "do the work" {
+	if got := freezeTurnPrompt(SendRequest{Message: "do the work"}, nil, nil).Input.Text; got != "do the work" {
 		t.Fatalf("unrequested goal prompt message = %q", got)
 	}
 }

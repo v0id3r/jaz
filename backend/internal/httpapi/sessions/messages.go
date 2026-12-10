@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,12 +9,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/httpapi"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionview"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/transcript"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionview"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/transcript"
+	"github.com/gluonfield/jaz/protocol"
 )
 
 const (
@@ -21,24 +23,25 @@ const (
 	maxTurns     = 48
 )
 
+type CloudHistoryProxy interface {
+	ActiveWorkspaceID() string
+	ProxyThreadHistory(http.ResponseWriter, *http.Request) bool
+}
+
 type MessagesHandler struct {
 	service *transcript.Service
+	cloud   CloudHistoryProxy
 }
 
 type messagesResponse struct {
 	*acpStateResponse
-	Session               sessionview.Response           `json:"session"`
-	Messages              []storage.Message              `json:"messages"`
-	Events                []sessionview.EventResponse    `json:"events"`
-	HasEarlier            bool                           `json:"has_earlier"`
-	BeforeMessageSeq      int64                          `json:"before_message_seq,omitempty"`
-	BeforeEventSeq        int64                          `json:"before_event_seq,omitempty"`
-	HistoryRevision       int64                          `json:"history_revision"`
-	LatestEventSeq        int64                          `json:"latest_event_seq"`
-	HistoryTargetEventSeq int64                          `json:"history_target_event_seq,omitempty"`
-	ACPMeta               map[string]transcript.Metadata `json:"acp_meta,omitempty"`
-	ACPChildren           []acp.Job                      `json:"acp_children,omitempty"`
-	ChildPermissions      []sessionevents.ACPPermission  `json:"acp_child_permissions,omitempty"`
+	Session          sessionview.Response           `json:"session"`
+	Messages         []storage.Message              `json:"messages"`
+	Events           []sessionview.EventResponse    `json:"events"`
+	LatestEventSeq   int64                          `json:"latest_event_seq"`
+	ACPMeta          map[string]transcript.Metadata `json:"acp_meta,omitempty"`
+	ACPChildren      []acp.Job                      `json:"acp_children,omitempty"`
+	ChildPermissions []sessionevents.ACPPermission  `json:"acp_child_permissions,omitempty"`
 }
 
 type acpStateResponse struct {
@@ -60,13 +63,47 @@ func NewMessagesHandler(service *transcript.Service) *MessagesHandler {
 	return &MessagesHandler{service: service}
 }
 
+func (h *MessagesHandler) WithCloud(cloud CloudHistoryProxy) *MessagesHandler {
+	copied := *h
+	copied.cloud = cloud
+	return &copied
+}
+
 func (h *MessagesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	request, err := pageRequest(r)
+	h.serveHistory(w, r, false)
+}
+
+func (h *MessagesHandler) CanonicalHistory(w http.ResponseWriter, r *http.Request) {
+	if h.cloud != nil && h.cloud.ProxyThreadHistory(w, r) {
+		return
+	}
+	h.serveHistory(w, r, true)
+}
+
+func (h *MessagesHandler) serveHistory(w http.ResponseWriter, r *http.Request, canonical bool) {
+	started := time.Now()
+	windowed := canonical || r.URL.Query().Has("after_seq")
+	parse := pageRequest
+	sessionID := r.PathValue("session")
+	if windowed {
+		parse = canonicalPageRequest
+	}
+	if canonical {
+		sessionID = r.PathValue("id")
+	}
+	request, err := parse(r)
 	if err != nil {
 		httpapi.WriteError(w, http.StatusBadRequest, err)
 		return
 	}
-	view, err := h.service.Load(r.Context(), r.PathValue("session"), request)
+	if h.cloud != nil && h.cloud.ActiveWorkspaceID() != storage.LocalWorkspaceID {
+		httpapi.WriteError(w, http.StatusNotFound, storage.ErrSessionNotFound)
+		return
+	}
+	view, err := h.service.Load(r.Context(), sessionID, request)
+	if h.cloud != nil && h.cloud.ActiveWorkspaceID() != storage.LocalWorkspaceID {
+		err = storage.ErrSessionNotFound
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrSessionNotFound):
@@ -79,18 +116,103 @@ func (h *MessagesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := view.Page
+	w.Header().Set("Server-Timing", fmt.Sprintf("session_history;dur=%.3f", time.Since(started).Seconds()*1000))
+	if request.AfterSeq != nil {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	response := messagesResponse{
 		Session: sessionview.Public(view.Session), Messages: sessionview.Messages(page.Messages),
-		Events: sessionview.Events(page.Events), HasEarlier: page.HasEarlier,
-		BeforeMessageSeq: page.BeforeMessageSeq, BeforeEventSeq: page.BeforeEventSeq,
-		HistoryRevision: page.HistoryRevision, LatestEventSeq: page.LatestEventSeq,
-		HistoryTargetEventSeq: page.HistoryTargetEventSeq,
-		ACPMeta:               view.Meta, ACPChildren: view.Children, ChildPermissions: view.ChildPermissions,
+		Events: sessionview.Events(page.Events), LatestEventSeq: page.LatestEventSeq,
+		ACPMeta: view.Meta, ACPChildren: view.Children, ChildPermissions: view.ChildPermissions,
 	}
 	if view.Snapshot != nil {
 		response.acpStateResponse = stateResponse(*view.Snapshot)
 	}
-	httpapi.WriteJSON(w, http.StatusOK, response)
+	if windowed {
+		writeHistory(w, r, response, page)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, struct {
+		messagesResponse
+		HasEarlier            bool  `json:"has_earlier"`
+		BeforeMessageSeq      int64 `json:"before_message_seq,omitempty"`
+		BeforeEventSeq        int64 `json:"before_event_seq,omitempty"`
+		HistoryRevision       int64 `json:"history_revision"`
+		HistoryTargetEventSeq int64 `json:"history_target_event_seq,omitempty"`
+	}{response, page.HasEarlier, page.BeforeMessageSeq, page.BeforeEventSeq, page.HistoryRevision, page.HistoryTargetEventSeq})
+}
+
+func writeHistory(w http.ResponseWriter, r *http.Request, response messagesResponse, page storage.TranscriptPage) {
+	response.Session.Backend = "local"
+	metadata := response.Session
+	metadata.TranscriptCheckpoint = nil
+	body, err := json.Marshal(metadata)
+	if err != nil {
+		httpapi.WriteError(w, http.StatusInternalServerError, err)
+		return
+	}
+	validators := page.HistoryCursor.Validators(body)
+	if response.Messages == nil {
+		response.Messages = []storage.Message{}
+	}
+	if response.acpStateResponse == nil {
+		response.acpStateResponse = &acpStateResponse{}
+	}
+	body, err = json.Marshal(struct {
+		messagesResponse
+		protocol.HistoryCursor
+		protocol.HistoryValidators
+	}{response, page.HistoryCursor, validators})
+	if err != nil {
+		httpapi.WriteError(w, http.StatusInternalServerError, err)
+		return
+	}
+	tag := protocol.ETag(body)
+	w.Header().Set("ETag", tag)
+	conditions := r.Header.Values("If-None-Match")
+	queryView := r.URL.Query().Get("history_view")
+	unchangedView := page.Unchanged && (queryView == validators.HistoryView ||
+		(queryView == "" && protocol.MatchesETag(conditions, validators.MetadataETag)))
+	if unchangedView || protocol.MatchesETag(conditions, tag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+func canonicalPageRequest(r *http.Request) (storage.TranscriptPageRequest, error) {
+	query := r.URL.Query()
+	limit := 200
+	if query.Has("limit") {
+		count, err := strconv.Atoi(query.Get("limit"))
+		if err != nil || count < 1 || count > 1000 {
+			return storage.TranscriptPageRequest{}, fmt.Errorf("limit must be between 1 and 1000")
+		}
+		limit = count
+	}
+	revision, err := nonNegative(query.Get("history_revision"), "history_revision")
+	if err != nil {
+		return storage.TranscriptPageRequest{}, err
+	}
+	if query.Has("after_seq") {
+		if query.Has("before_seq") || query.Has("before_message_seq") || query.Has("before_event_seq") || query.Has("turns") {
+			return storage.TranscriptPageRequest{}, fmt.Errorf("after_seq cannot be combined with backward pagination")
+		}
+		after, err := nonNegative(query.Get("after_seq"), "after_seq")
+		if err != nil || strings.TrimSpace(query.Get("after_seq")) == "" {
+			return storage.TranscriptPageRequest{}, fmt.Errorf("after_seq must be a non-negative integer")
+		}
+		if revision == 0 {
+			return storage.TranscriptPageRequest{}, fmt.Errorf("history_revision is required with after_seq")
+		}
+		return storage.TranscriptPageRequest{Limit: limit, AfterSeq: &after, HistoryRevision: revision}, nil
+	}
+	before, err := nonNegative(query.Get("before_seq"), "before_seq")
+	if err != nil || (query.Has("before_seq") && before == 0) {
+		return storage.TranscriptPageRequest{}, fmt.Errorf("before_seq must be a positive integer")
+	}
+	return storage.TranscriptPageRequest{Limit: limit, BeforeSeq: before, HistoryRevision: revision}, nil
 }
 
 func stateResponse(job acp.Job) *acpStateResponse {

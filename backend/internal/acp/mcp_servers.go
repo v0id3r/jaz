@@ -8,10 +8,10 @@ import (
 	"strings"
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpdeferred"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/serverconfig"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpdeferred"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
 )
 
 const jaztoolsSurfaceQueryParam = "jaztools_surface"
@@ -39,17 +39,25 @@ type httpMCPServer struct {
 	Headers []mcpconfig.Header `json:"headers"`
 }
 
-func (m *Manager) mcpServersForAgent(ctx context.Context, initRaw json.RawMessage, policy, agent string) []json.RawMessage {
+type mcpProcess struct {
+	mcpPolicy   string
+	mcpAttached bool
+	mcpRefresh  string
+	mcpRevision uint64
+}
+
+func supportsHTTPMCP(initRaw json.RawMessage) bool {
 	var init struct {
 		AgentCapabilities acpschema.AgentCapabilities `json:"agentCapabilities"`
 	}
-	if err := json.Unmarshal(initRaw, &init); err != nil {
+	return json.Unmarshal(initRaw, &init) == nil && init.AgentCapabilities.MCPCapabilities != nil && init.AgentCapabilities.MCPCapabilities.HTTP
+}
+
+func (m *Manager) mcpServersForAgent(ctx context.Context, initRaw json.RawMessage, policy, agent string) []json.RawMessage {
+	if !supportsHTTPMCP(initRaw) {
 		return []json.RawMessage{}
 	}
-	if init.AgentCapabilities.MCPCapabilities == nil || !init.AgentCapabilities.MCPCapabilities.HTTP {
-		return []json.RawMessage{}
-	}
-	servers, err := enabledHTTPMCPServers(ctx, m.cfg.MCPStore, policy)
+	servers, err := enabledHTTPMCPServers(ctx, m.cfg.MCPServers, policy)
 	if err != nil {
 		m.log.Warn("load mcp servers for acp failed", "error", err)
 		servers = nil
@@ -77,15 +85,35 @@ func (m *Manager) mcpServersForAgent(ctx context.Context, initRaw json.RawMessag
 	return servers
 }
 
-func enabledHTTPMCPServers(ctx context.Context, store mcpconfig.ServerReader, policy string) ([]json.RawMessage, error) {
-	if store == nil {
-		return nil, nil
-	}
-	servers, err := store.ListMCPServers()
+type SessionMCPServers interface {
+	ListMCPServersForSession(string) ([]mcpconfig.Server, error)
+}
+
+func enabledHTTPMCPServers(ctx context.Context, source SessionMCPServers, policy string) ([]json.RawMessage, error) {
+	servers, err := sessionHTTPMCPServers(ctx, source, policy)
 	if err != nil {
 		return nil, err
 	}
 	var out []json.RawMessage
+	for _, server := range servers {
+		data, err := json.Marshal(server)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, data)
+	}
+	return out, nil
+}
+
+func sessionHTTPMCPServers(ctx context.Context, source SessionMCPServers, policy string) ([]httpMCPServer, error) {
+	if source == nil {
+		return nil, nil
+	}
+	servers, err := source.ListMCPServersForSession(mcpsession.ID(ctx))
+	if err != nil {
+		return nil, err
+	}
+	var out []httpMCPServer
 	for _, server := range servers {
 		if !server.Enabled {
 			continue
@@ -106,17 +134,12 @@ func enabledHTTPMCPServers(ctx context.Context, store mcpconfig.ServerReader, po
 			// codex-acp's schema requires an array; null fails session/new.
 			headers = []mcpconfig.Header{}
 		}
-		payload := httpMCPServer{
+		out = append(out, httpMCPServer{
 			Type:    "http",
 			Name:    server.Name,
 			URL:     mcpServerURL(policy, server),
 			Headers: headers,
-		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, json.RawMessage(data))
+		})
 	}
 	return out, nil
 }

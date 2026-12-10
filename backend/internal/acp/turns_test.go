@@ -7,7 +7,7 @@ import (
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func TestPromptContentBlocksKeepsSkillReferencesInUserMessage(t *testing.T) {
@@ -47,6 +47,24 @@ func TestMessageWithContextLabelsSelectionsAboveMessage(t *testing.T) {
 		"<user_request>\n" +
 		"explain this\n" +
 		"</user_request>"
+	if got != want {
+		t.Fatalf("messageWithContext() = %q, want %q", got, want)
+	}
+}
+
+func TestMessageWithContextQuotesTheMessageBeingAnswered(t *testing.T) {
+	got := messageWithContext("make it shorter", []storage.MessageContext{{
+		Type: storage.ContextTypeReply,
+		ID:   "m12",
+		Role: "assistant",
+		Text: "Here is the draft…",
+	}})
+	want := "<message_context>\n" +
+		"<replying_to author=\"assistant\">\n" +
+		"```\nHere is the draft…\n```\n" +
+		"</replying_to>\n" +
+		"</message_context>\n\n" +
+		"<user_request>\nmake it shorter\n</user_request>"
 	if got != want {
 		t.Fatalf("messageWithContext() = %q, want %q", got, want)
 	}

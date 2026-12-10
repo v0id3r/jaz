@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/acp"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 func TestKimiSystemPromptStaysInSessionMetadataAcrossManagerRestart(t *testing.T) {
@@ -112,4 +112,19 @@ func readFakeACPRequests(t *testing.T, path string) []fakeACPRequest {
 		t.Fatal(err)
 	}
 	return requests
+}
+
+func acpRequestText(t *testing.T, request fakeACPRequest) string {
+	t.Helper()
+	var params struct {
+		Prompt []struct{ Text string }
+	}
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	for _, block := range params.Prompt {
+		text.WriteString(block.Text)
+	}
+	return text.String()
 }

@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type LoopRunner struct {
@@ -59,7 +59,6 @@ func (r *LoopRunner) startACPLoopRun(execution loops.Execution) {
 		req.StoredModel = true
 		req.SourceID = run.ID
 		req.ArtifactSurface = execution.ArtifactSurface
-		req.SystemPromptExtensions = execution.SystemPromptExtensions
 		spawned, err := r.server.ACP.Spawn(startCtx, req)
 		if err != nil {
 			r.finishLoopRun(execution, loops.RunStatusError, err.Error())
@@ -87,6 +86,8 @@ func loopRunSpawn(loop loops.Loop) acp.SpawnRequest {
 	return acp.SpawnRequest{
 		ACPAgent:        strings.TrimSpace(loop.ACPAgent),
 		ParentID:        loop.BotID,
+		WorkspaceID:     loop.WorkspaceID,
+		SpaceID:         loop.SpaceID,
 		ModelProvider:   loop.ModelProvider,
 		Model:           loop.Model,
 		ReasoningEffort: loop.ReasoningEffort,

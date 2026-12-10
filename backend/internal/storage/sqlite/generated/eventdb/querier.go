@@ -14,12 +14,19 @@ type Querier interface {
 	ArtifactChatVisibility(ctx context.Context, arg ArtifactChatVisibilityParams) (int64, error)
 	BotChatPageStart(ctx context.Context, arg BotChatPageStartParams) (int64, error)
 	BotChatPageTarget(ctx context.Context, arg BotChatPageTargetParams) (int64, error)
+	CanonicalBotStatus(ctx context.Context, arg CanonicalBotStatusParams) (CanonicalBotStatusRow, error)
+	CanonicalHistoryDelta(ctx context.Context, arg CanonicalHistoryDeltaParams) ([]TranscriptWindow, error)
+	CanonicalHistoryEvents(ctx context.Context, arg CanonicalHistoryEventsParams) ([]CanonicalHistoryEventsRow, error)
+	CanonicalHistoryHead(ctx context.Context, threadID string) (int64, error)
+	CanonicalHistoryWindow(ctx context.Context, arg CanonicalHistoryWindowParams) ([]TranscriptWindow, error)
+	CanonicalReplayWindow(ctx context.Context, arg CanonicalReplayWindowParams) ([]CanonicalReplayWindowRow, error)
 	CompleteSessionEventCompaction(ctx context.Context, arg CompleteSessionEventCompactionParams) (int64, error)
 	DeleteSessionEvent(ctx context.Context, arg DeleteSessionEventParams) error
 	DeleteSessionEventByCoalesceKey(ctx context.Context, arg DeleteSessionEventByCoalesceKeyParams) (int64, error)
 	DeleteSessionEvents(ctx context.Context, arg DeleteSessionEventsParams) error
 	GetSessionEventByCoalesceKey(ctx context.Context, arg GetSessionEventByCoalesceKeyParams) (GetSessionEventByCoalesceKeyRow, error)
 	GetSessionEventCompactionState(ctx context.Context, threadID string) (GetSessionEventCompactionStateRow, error)
+	HasCanonicalMessagesInRange(ctx context.Context, arg HasCanonicalMessagesInRangeParams) (bool, error)
 	HasOpenQuestion(ctx context.Context, threadID string) (bool, error)
 	HasPendingSessionEventCompaction(ctx context.Context, runningStatus string) (bool, error)
 	LatestBotRoomMessage(ctx context.Context, arg LatestBotRoomMessageParams) (LatestBotRoomMessageRow, error)
@@ -28,6 +35,7 @@ type Querier interface {
 	ListBotActivityEvents(ctx context.Context, arg ListBotActivityEventsParams) ([]ListBotActivityEventsRow, error)
 	ListLatestACPTurn(ctx context.Context, threadID string) ([]ListLatestACPTurnRow, error)
 	ListOverviewEvents(ctx context.Context, threadID string) ([]ListOverviewEventsRow, error)
+	ListRecentBotConversationEvents(ctx context.Context, arg ListRecentBotConversationEventsParams) ([]ListRecentBotConversationEventsRow, error)
 	ListSessionEventCompactionPage(ctx context.Context, arg ListSessionEventCompactionPageParams) ([]ListSessionEventCompactionPageRow, error)
 	ListSessionEventPage(ctx context.Context, arg ListSessionEventPageParams) ([]ListSessionEventPageRow, error)
 	ListSessionEventPageSizes(ctx context.Context, arg ListSessionEventPageSizesParams) ([]ListSessionEventPageSizesRow, error)
@@ -38,11 +46,13 @@ type Querier interface {
 	ListSessionPluginViews(ctx context.Context) ([]ListSessionPluginViewsRow, error)
 	ListSessionQuestionEvents(ctx context.Context, threadID string) ([]ListSessionQuestionEventsRow, error)
 	ListThreadPluginViews(ctx context.Context, threadID string) ([]ListThreadPluginViewsRow, error)
+	ListThreadsArtifacts(ctx context.Context, arg ListThreadsArtifactsParams) ([]ListThreadsArtifactsRow, error)
 	NextSessionEventCompaction(ctx context.Context, runningStatus string) (string, error)
 	NextSessionEventSeq(ctx context.Context, threadID string) (int64, error)
 	SetSessionEventCoalesceKey(ctx context.Context, arg SetSessionEventCoalesceKeyParams) error
 	SetSessionEventProjection(ctx context.Context, arg SetSessionEventProjectionParams) error
 	SkipSessionEventCompaction(ctx context.Context, arg SkipSessionEventCompactionParams) (int64, error)
+	UpdateSessionEvent(ctx context.Context, arg UpdateSessionEventParams) (int64, error)
 	UpsertSessionEvent(ctx context.Context, arg UpsertSessionEventParams) error
 }
 

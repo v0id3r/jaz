@@ -1,11 +1,11 @@
--- name: StartSessionTurn :exec
+-- name: StartSessionTurn :execrows
 UPDATE threads
 SET status = 'running',
     error = NULL,
     turn = sqlc.arg(turn),
     updated_at_ms = sqlc.arg(started_at_ms),
     last_attention_at_ms = sqlc.arg(started_at_ms)
-WHERE id = sqlc.arg(id);
+WHERE id = sqlc.arg(id) AND NOT (archived = 1 AND source_type IS 'swarm_worker');
 
 -- name: ClaimTurn :execrows
 UPDATE threads
@@ -14,7 +14,7 @@ SET status = 'running',
     turn = sqlc.arg(turn),
     updated_at_ms = sqlc.arg(started_at_ms),
     last_attention_at_ms = sqlc.arg(started_at_ms)
-WHERE id = sqlc.arg(id) AND status <> 'running';
+WHERE id = sqlc.arg(id) AND status <> 'running' AND NOT (archived = 1 AND source_type IS 'swarm_worker');
 
 -- name: GetRunningTurn :one
 SELECT turn FROM threads WHERE id = sqlc.arg(id) AND status = 'running' AND turn <> '';
@@ -37,12 +37,13 @@ UPDATE threads
 SET turn = json_set(turn,
     '$.goal_requested', json(CASE WHEN CAST(sqlc.arg(goal_requested) AS INTEGER) THEN 'true' ELSE 'false' END),
     '$.parent_visible', json(CASE WHEN CAST(sqlc.arg(parent_visible) AS INTEGER) THEN 'true' ELSE 'false' END),
-    '$.notify_parent', json(CASE WHEN CAST(sqlc.arg(notify_parent) AS INTEGER) THEN 'true' ELSE 'false' END))
+    '$.notify_parent', json(CASE WHEN CAST(sqlc.arg(notify_parent) AS INTEGER) THEN 'true' ELSE 'false' END),
+    '$.swarm_authorized', json(CASE WHEN CAST(sqlc.arg(swarm_authorized) AS INTEGER) OR json_extract(turn, '$.swarm_authorized') THEN 'true' ELSE 'false' END))
 WHERE id = sqlc.arg(id) AND status = 'running' AND turn <> '';
 
 -- name: AppendTurnSteer :exec
 UPDATE threads
-SET turn = json_set(turn, '$.steers', json_insert(COALESCE(json_extract(turn, '$.steers'), '[]'), '$[#]', json(sqlc.arg(steer))))
+SET turn = json_set(turn, sqlc.arg(path), json_insert(COALESCE(json_extract(turn, sqlc.arg(path)), '[]'), '$[#]', json(sqlc.arg(steer))))
 WHERE id = sqlc.arg(id) AND status = 'running' AND turn <> '';
 
 -- name: KeepTurnSteers :exec

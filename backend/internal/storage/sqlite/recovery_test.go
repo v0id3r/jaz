@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/storage"
 	"github.com/pressly/goose/v3"
-	"github.com/wins/jaz/backend/internal/storage"
 )
 
 func TestReopenMarksRunningChatsInterruptedWithoutLosingState(t *testing.T) {
@@ -34,6 +34,10 @@ func TestReopenMarksRunningChatsInterruptedWithoutLosingState(t *testing.T) {
 	before, err := store.LoadSession(session.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	sessions, err := ReadWorktreeSessions(root)
+	if err != nil || len(sessions) != 1 || !reflect.DeepEqual(before, sessions[0]) {
+		t.Fatalf("read-only worktree sessions while the store owns the root = %+v, %v", sessions, err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)

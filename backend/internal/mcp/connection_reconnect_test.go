@@ -15,16 +15,16 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/tools"
+	"github.com/gluonfield/jaz/backend/pkg/integrations"
+	integrationoauth "github.com/gluonfield/jaz/backend/pkg/integrations/oauth"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/server"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/tools"
-	"github.com/wins/jaz/backend/pkg/integrations"
-	integrationoauth "github.com/wins/jaz/backend/pkg/integrations/oauth"
 	"golang.org/x/oauth2"
 )
 
@@ -238,9 +238,6 @@ func TestConnectionsSignInReconcilesActualTargetTools(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("abandoned OAuth attempt did not finish")
 				}
-				if conflict := manager.Authorize(ctx, targetServer, opts); !strings.Contains(conflict.Error, "already in progress") {
-					t.Fatalf("old attempt cleanup cleared replacement: %+v", conflict)
-				}
 				if late := respond(start.AuthURL, "late-code"); late.Code != http.StatusBadRequest {
 					t.Fatalf("abandoned OAuth callback accepted: status = %d", late.Code)
 				}
@@ -267,12 +264,16 @@ func TestConnectionsSignInReconcilesActualTargetTools(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("replacement callback did not reach connection save")
 				}
-				_, err := startConnect()
+				retried := make(chan error, 1)
+				go func() {
+					_, err := startConnect()
+					retried <- err
+				}()
 				close(saveAllowed)
-				if err == nil || !strings.Contains(err.Error(), "already in progress") {
-					t.Fatalf("retry accepted after consent: %v", err)
-				}
 				callback = <-done
+				if err := <-retried; err != nil {
+					t.Fatalf("retry after consent failed: %v", err)
+				}
 			} else {
 				callback = respond(start.AuthURL, "approved-code")
 			}

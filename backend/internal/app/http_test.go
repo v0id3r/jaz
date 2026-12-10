@@ -11,24 +11,28 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	previewapi "github.com/wins/jaz/backend/internal/httpapi/preview"
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	mcpruntime "github.com/wins/jaz/backend/internal/mcp"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/tools"
-	usagecore "github.com/wins/jaz/backend/internal/usage"
-	"github.com/wins/jaz/backend/internal/visualize"
-	"github.com/wins/jaz/backend/pkg/integrations"
-	integrationoauth "github.com/wins/jaz/backend/pkg/integrations/oauth"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	pluginsapi "github.com/gluonfield/jaz/backend/internal/httpapi/plugins"
+	previewapi "github.com/gluonfield/jaz/backend/internal/httpapi/preview"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	mcpruntime "github.com/gluonfield/jaz/backend/internal/mcp"
+	"github.com/gluonfield/jaz/backend/internal/memoryservice"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/tools"
+	usagecore "github.com/gluonfield/jaz/backend/internal/usage"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
+	"github.com/gluonfield/jaz/backend/pkg/integrations"
+	integrationoauth "github.com/gluonfield/jaz/backend/pkg/integrations/oauth"
 	"go.uber.org/fx"
 )
 
@@ -64,6 +68,73 @@ func (fakeConnectionOAuthStore) DeleteConnection(context.Context, string) (bool,
 	return false, nil
 }
 
+func TestDesktopThreadPluginViewsProxyPreservesStateRevision(t *testing.T) {
+	const route = "/v1/threads/cloud-thread/plugin-views"
+	const workspace = "cloud-fixture"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer cloud-key" {
+			t.Error("missing Cloud credentials")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + route:
+			_, _ = w.Write([]byte(`{"plugin_views":[]}`))
+		case "POST " + route:
+			_, _ = w.Write([]byte(`{"reference":"example/quiz","file":"state.json"}`))
+		case "GET " + route + "/state":
+			w.Header().Set("ETag", `"3"`)
+			_, _ = w.Write([]byte(`{"answer":"old"}`))
+		case "PUT " + route + "/state":
+			var state map[string]string
+			if r.Header.Get("If-Match") != `"3"` ||
+				r.URL.Query().Get("reference") != "example/quiz" ||
+				r.URL.Query().Get("file") != "state.json" ||
+				json.NewDecoder(r.Body).Decode(&state) != nil || state["answer"] != "new" {
+				t.Error("revision, view, or state missing on Cloud update")
+			}
+			w.Header().Set("ETag", `"4"`)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected Cloud route %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	store, err := sqlitestore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.SaveCloudAccount(t.Context(), storage.CloudAccount{ID: workspace, BaseURL: upstream.URL, Token: "cloud-key"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyCloudWorkspaceChange(t.Context(), storage.CloudWorkspaceChange{ActiveID: workspace}); err != nil {
+		t.Fatal(err)
+	}
+	handler := (&server.Server{
+		Store: store, Cloud: cloudsync.New(store, nil),
+		ThreadRoutes: NewThreadRoutes(nil, pluginsapi.NewViewHandler(nil)),
+	}).Handler()
+	state := route + "/state?reference=example%2Fquiz&file=state.json"
+	for _, req := range []struct {
+		method, path, body, etag string
+		status                   int
+	}{
+		{"GET", route, "", "", http.StatusOK},
+		{"POST", route, `{"reference":"example/status","file":"state.json","name":"quiz","title":"Quiz"}`, "", http.StatusOK},
+		{"GET", state, "", `"3"`, http.StatusOK},
+		{"PUT", state, `{"answer":"new"}`, `"4"`, http.StatusNoContent},
+	} {
+		request := httptest.NewRequest(req.method, req.path, strings.NewReader(req.body))
+		request.Header.Set(cloudsync.WorkspaceHeader, workspace)
+		request.Header.Set("If-Match", `"3"`)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != req.status || response.Header().Get("ETag") != req.etag {
+			t.Fatalf("%s %s = %d ETag %q", req.method, req.path, response.Code, response.Header().Get("ETag"))
+		}
+	}
+}
+
 func TestHTTPModuleProvidesRoute(t *testing.T) {
 	store, err := sqlitestore.New(t.TempDir())
 	if err != nil {
@@ -75,9 +146,10 @@ func TestHTTPModuleProvidesRoute(t *testing.T) {
 	var publicRoutes server.PublicRoutes
 	app := fx.New(
 		fx.NopLogger,
-		fx.Supply(mcpruntime.NewManager(store, nil, tools.NewRegistry(), nil), Config{}, RuntimeAuthKey("secret"), serverconfig.Config{}, store, manager, acp.AgentCatalog{}, runtimefiles.New(store.RootDir())),
+		fx.Supply(mcpruntime.NewManager(store, nil, tools.NewRegistry(), nil), cloudsync.New(store, nil), Config{}, RuntimeAuthKey("secret"), serverconfig.Config{}, store, manager, acp.AgentCatalog{}, runtimefiles.New(store.RootDir())),
 		fx.Provide(NewOAuthBroker, NewMicrosoftCopilotAuth, NewProviderSource, sessionevents.New, fx.Annotate(visualize.NewService, fx.From(new(*sqlitestore.Store), new(*sqlitestore.Store), new(*sessionevents.Bus)))),
 		fx.Provide(func() storage.Store { return store }),
+		fx.Provide(func() projects.Store { return store }),
 		fx.Provide(func() storage.PluginStore { return store }),
 		fx.Provide(func() *connections.Catalog { return connections.NewCatalog(nil) }),
 		fx.Provide(
@@ -91,6 +163,7 @@ func TestHTTPModuleProvidesRoute(t *testing.T) {
 		),
 		fx.Provide(func() storage.UsageEventStore { return fakeUsageStore{} }),
 		fx.Provide(func() storage.FeedStore { return fakeFeedStore{} }),
+		fx.Provide(NewInstructionsStore, projects.New, routeTestMemory(t)),
 		HTTPModule(),
 		fx.Populate(&routes, &publicRoutes),
 	)
@@ -107,14 +180,23 @@ func TestHTTPModuleProvidesRoute(t *testing.T) {
 	requireRoute(t, routes, "GET /v1/notifications/stream")
 	requireRoute(t, routes, "GET /v1/sessions/{session}/messages")
 	requireRoute(t, routes, "GET /v1/sessions/{session}/overview")
-	requireRoute(t, routes, "POST /v1/sessions/{session}/plugin-views")
 	requireRoute(t, routes, "DELETE /v1/sessions/{session}/goal")
 	requireRoute(t, routes, "POST /v1/sessions/{session}/agent/input")
 	requireRoute(t, routes, "PUT /v1/sessions/{session}/mcp/discovery")
 	requireRoute(t, routes, "GET /v1/settings/voice")
 	requireRoute(t, routes, "PUT /v1/settings/voice")
 	requireRoute(t, routes, "POST /v1/voice/connect")
+	requireRoute(t, routes, "POST /v1/voice/prewarm")
 	requireRoute(t, routes, "POST /v1/sessions/{session}/voice/transcript")
+	requireRoute(t, routes, "GET /v1/cloud/status")
+	requireRoute(t, routes, "POST /v1/cloud/connect")
+	requireRoute(t, routes, "POST /v1/cloud/switch")
+	requireRoute(t, routes, "POST /v1/cloud/disconnect")
+	requireRoute(t, routes, "POST /v1/cloud/sync")
+	requireRoute(t, routes, "GET /v1/spaces")
+	requireRoute(t, routes, "GET /v1/models")
+	requireRoute(t, routes, "GET /v1/machines")
+	requireRoute(t, routes, "GET /v1/instructions/{scope}/{scope_id}/{kind}")
 	requireRoute(t, routes, "/v1/preview/")
 	response := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/v1/sessions?archived=true&limit=1", nil)
@@ -174,74 +256,6 @@ func TestHTTPModuleProvidesRoute(t *testing.T) {
 		publicRoutes[0].Match == nil ||
 		publicRoutes[0].Handler == nil {
 		t.Fatalf("publicRoutes = %#v", publicRoutes)
-	}
-}
-
-func TestNewRoutesMountsDeviceRevokeAsMethodRoute(t *testing.T) {
-	store, err := sqlitestore.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	routes := NewRoutes(routeDeps{
-		Usage:   usagecore.NewService(fakeUsageStore{}),
-		Devices: deviceauth.New(store),
-		Store:   store,
-		Preview: testPreviewHandler(t),
-	})
-	var foundRevoke bool
-	connectionMethods := map[string]bool{}
-	for _, route := range routes {
-		if route.Pattern == "/v1/devices/" {
-			t.Fatalf("mounted generic device item route")
-		}
-		if route.Pattern == "DELETE /v1/devices/{id}" && route.Handler != nil {
-			foundRevoke = true
-		}
-		if (route.Pattern == "GET /v1/devices/connection-link" || route.Pattern == "PUT /v1/devices/connection-link") && route.Handler != nil {
-			connectionMethods[route.Pattern] = true
-		}
-	}
-	if !foundRevoke {
-		t.Fatalf("missing DELETE device revoke route: %#v", routes)
-	}
-	if len(connectionMethods) != 2 {
-		t.Fatalf("device connection link methods = %#v", connectionMethods)
-	}
-}
-
-func TestNewRoutesDisablePairingGatesPairingRoutes(t *testing.T) {
-	store, err := sqlitestore.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	mounted := func(disable bool) (pairing, register bool) {
-		routes := NewRoutes(routeDeps{
-			Usage:   usagecore.NewService(fakeUsageStore{}),
-			Jaz:     Config{Devices: DevicesConfig{DisablePairing: disable}},
-			Devices: deviceauth.New(store),
-			Store:   store,
-			Preview: testPreviewHandler(t),
-		})
-		for _, route := range routes {
-			switch route.Pattern {
-			case "POST /v1/devices/pairing-requests", "/v1/devices/pairing-requests/":
-				pairing = true
-			case "POST /v1/devices/register":
-				register = register || route.Handler != nil
-			}
-		}
-		return
-	}
-
-	if pairing, register := mounted(false); !pairing || !register {
-		t.Fatalf("default: pairing=%v register=%v, want both mounted", pairing, register)
-	}
-	if pairing, register := mounted(true); pairing || !register {
-		t.Fatalf("disabled: pairing=%v register=%v, want only register", pairing, register)
 	}
 }
 
@@ -331,6 +345,9 @@ func TestHTTPModuleWiresWithNewStore(t *testing.T) {
 		fx.Provide(func(store *sqlitestore.Store) *acp.Manager {
 			return acp.NewManager(store, acp.Config{}, nil)
 		}),
+		fx.Provide(NewInstructionsStore, projects.New, routeTestMemory(t), func(store *sqlitestore.Store) *cloudsync.Service {
+			return cloudsync.New(store, nil)
+		}),
 		HTTPModule(),
 		fx.Populate(&routes, &publicRoutes, &store),
 	)
@@ -367,6 +384,17 @@ func TestHTTPModuleWiresWithNewStore(t *testing.T) {
 	}
 	if err := json.NewDecoder(response.Body).Decode(&push); err != nil || response.StatusCode != http.StatusOK || push.Configured {
 		t.Fatalf("push route did not start with the real router: status=%d configured=%v error=%v", response.StatusCode, push.Configured, err)
+	}
+}
+
+func routeTestMemory(t *testing.T) func(Config, runtimefiles.Layout, *sqlitestore.Store) (*memoryservice.Service, error) {
+	return func(cfg Config, layout runtimefiles.Layout, store *sqlitestore.Store) (*memoryservice.Service, error) {
+		memory, err := NewMemory(cfg, layout)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = memory.Close() })
+		return memoryservice.New(memory, store, nil, ""), nil
 	}
 }
 

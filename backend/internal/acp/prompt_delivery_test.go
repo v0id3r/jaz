@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 // An agent that queues prompts takes one in when it answers the prompt before
@@ -36,7 +36,7 @@ func TestTurnKeepsEachSteerUntilTheAgentTakesItIn(t *testing.T) {
 	}
 	steer := func(text string) {
 		t.Helper()
-		if _, err := manager.reserveSteer(job, SteerRequest{Session: session.ID, Message: text}, nil, text); err != nil {
+		if _, err := manager.reserveSteer(job, SteerRequest{Session: session.ID, Message: text}, nil, &storage.TurnPrompt{Message: text}); err != nil {
 			t.Fatal(err)
 		}
 	}

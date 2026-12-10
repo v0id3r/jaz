@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/integrationingest"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/tools"
+	integrationoauth "github.com/gluonfield/jaz/backend/pkg/integrations/oauth"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/integrationingest"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/tools"
-	integrationoauth "github.com/wins/jaz/backend/pkg/integrations/oauth"
 )
 
 type testStore struct {
@@ -32,11 +32,9 @@ func (s *testStore) ListMCPServers() ([]mcpconfig.Server, error) {
 
 func TestCallbackReceiverSurfacesAuthURLAndCompletesFromCallback(t *testing.T) {
 	manager := NewManager(&testStore{}, newMemTokenStore(), tools.NewRegistry(), log.New(io.Discard))
-	started := make(chan string, 1)
 	receiver := &callbackReceiver{
 		manager: manager,
-		started: started,
-		pending: newAuthorizationPending(),
+		pending: newAuthorizationPending(t.Context()),
 	}
 	authURL := "https://auth.example.com/authorize?client_id=jaz&state=state-1"
 	done := make(chan struct {
@@ -54,7 +52,8 @@ func TestCallbackReceiverSurfacesAuthURLAndCompletesFromCallback(t *testing.T) {
 	}()
 
 	select {
-	case start := <-started:
+	case <-receiver.pending.ready:
+		start := receiver.pending.authURL
 		if start != authURL {
 			t.Fatalf("auth url = %q, want %q", start, authURL)
 		}
@@ -97,18 +96,16 @@ func TestCallbackReceiverSurfacesAuthURLAndCompletesFromCallback(t *testing.T) {
 
 func TestCompleteAuthorizationReturnsFinalFailureStatus(t *testing.T) {
 	manager := NewManager(&testStore{}, newMemTokenStore(), tools.NewRegistry(), log.New(io.Discard))
-	started := make(chan string, 1)
 	receiver := &callbackReceiver{
 		manager: manager,
-		started: started,
-		pending: newAuthorizationPending(),
+		pending: newAuthorizationPending(t.Context()),
 	}
 	done := make(chan error, 1)
 	go func() {
 		_, _ = receiver.fetch(context.Background(), "https://auth.example.com/authorize?state=state-fail")
 	}()
 	select {
-	case <-started:
+	case <-receiver.pending.ready:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for auth url")
 	}
@@ -636,11 +633,16 @@ func TestBuiltinServersDoNotShareToolNames(t *testing.T) {
 
 // newEchoHandler is a fresh server process: it knows no earlier sessions.
 func newEchoHandler() http.Handler {
+	remote := newEchoServer()
+	return mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return remote }, &mcpsdk.StreamableHTTPOptions{JSONResponse: true})
+}
+
+func newEchoServer() *mcpsdk.Server {
 	remote := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "restarting", Version: "1.0.0"}, nil)
 	mcpsdk.AddTool(remote, &mcpsdk.Tool{Name: "echo"}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input echoInput) (*mcpsdk.CallToolResult, any, error) {
 		return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "got " + input.Value}}}, nil, nil
 	})
-	return mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return remote }, &mcpsdk.StreamableHTTPOptions{JSONResponse: true})
+	return remote
 }
 
 func TestManagerResumesSessionAfterServerRestart(t *testing.T) {

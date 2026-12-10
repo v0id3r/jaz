@@ -56,17 +56,18 @@ func (q *Queries) AppendTurnReply(ctx context.Context, arg AppendTurnReplyParams
 
 const appendTurnSteer = `-- name: AppendTurnSteer :exec
 UPDATE threads
-SET turn = json_set(turn, '$.steers', json_insert(COALESCE(json_extract(turn, '$.steers'), '[]'), '$[#]', json(?1)))
-WHERE id = ?2 AND status = 'running' AND turn <> ''
+SET turn = json_set(turn, ?1, json_insert(COALESCE(json_extract(turn, ?1), '[]'), '$[#]', json(?2)))
+WHERE id = ?3 AND status = 'running' AND turn <> ''
 `
 
 type AppendTurnSteerParams struct {
+	Path  interface{} `json:"path"`
 	Steer interface{} `json:"steer"`
 	ID    string      `json:"id"`
 }
 
 func (q *Queries) AppendTurnSteer(ctx context.Context, arg AppendTurnSteerParams) error {
-	_, err := q.db.ExecContext(ctx, appendTurnSteer, arg.Steer, arg.ID)
+	_, err := q.db.ExecContext(ctx, appendTurnSteer, arg.Path, arg.Steer, arg.ID)
 	return err
 }
 
@@ -107,7 +108,7 @@ SET status = 'running',
     turn = ?1,
     updated_at_ms = ?2,
     last_attention_at_ms = ?2
-WHERE id = ?3 AND status <> 'running'
+WHERE id = ?3 AND status <> 'running' AND NOT (archived = 1 AND source_type IS 'swarm_worker')
 `
 
 type ClaimTurnParams struct {
@@ -248,15 +249,17 @@ UPDATE threads
 SET turn = json_set(turn,
     '$.goal_requested', json(CASE WHEN CAST(?1 AS INTEGER) THEN 'true' ELSE 'false' END),
     '$.parent_visible', json(CASE WHEN CAST(?2 AS INTEGER) THEN 'true' ELSE 'false' END),
-    '$.notify_parent', json(CASE WHEN CAST(?3 AS INTEGER) THEN 'true' ELSE 'false' END))
-WHERE id = ?4 AND status = 'running' AND turn <> ''
+    '$.notify_parent', json(CASE WHEN CAST(?3 AS INTEGER) THEN 'true' ELSE 'false' END),
+    '$.swarm_authorized', json(CASE WHEN CAST(?4 AS INTEGER) OR json_extract(turn, '$.swarm_authorized') THEN 'true' ELSE 'false' END))
+WHERE id = ?5 AND status = 'running' AND turn <> ''
 `
 
 type SetTurnIntentParams struct {
-	GoalRequested int64  `json:"goal_requested"`
-	ParentVisible int64  `json:"parent_visible"`
-	NotifyParent  int64  `json:"notify_parent"`
-	ID            string `json:"id"`
+	GoalRequested   int64  `json:"goal_requested"`
+	ParentVisible   int64  `json:"parent_visible"`
+	NotifyParent    int64  `json:"notify_parent"`
+	SwarmAuthorized int64  `json:"swarm_authorized"`
+	ID              string `json:"id"`
 }
 
 func (q *Queries) SetTurnIntent(ctx context.Context, arg SetTurnIntentParams) (int64, error) {
@@ -264,6 +267,7 @@ func (q *Queries) SetTurnIntent(ctx context.Context, arg SetTurnIntentParams) (i
 		arg.GoalRequested,
 		arg.ParentVisible,
 		arg.NotifyParent,
+		arg.SwarmAuthorized,
 		arg.ID,
 	)
 	if err != nil {
@@ -322,14 +326,14 @@ func (q *Queries) SetTurnRetries(ctx context.Context, arg SetTurnRetriesParams) 
 	return result.RowsAffected()
 }
 
-const startSessionTurn = `-- name: StartSessionTurn :exec
+const startSessionTurn = `-- name: StartSessionTurn :execrows
 UPDATE threads
 SET status = 'running',
     error = NULL,
     turn = ?1,
     updated_at_ms = ?2,
     last_attention_at_ms = ?2
-WHERE id = ?3
+WHERE id = ?3 AND NOT (archived = 1 AND source_type IS 'swarm_worker')
 `
 
 type StartSessionTurnParams struct {
@@ -338,7 +342,10 @@ type StartSessionTurnParams struct {
 	ID          string `json:"id"`
 }
 
-func (q *Queries) StartSessionTurn(ctx context.Context, arg StartSessionTurnParams) error {
-	_, err := q.db.ExecContext(ctx, startSessionTurn, arg.Turn, arg.StartedAtMs, arg.ID)
-	return err
+func (q *Queries) StartSessionTurn(ctx context.Context, arg StartSessionTurnParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, startSessionTurn, arg.Turn, arg.StartedAtMs, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

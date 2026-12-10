@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
 )
 
 func codexFastModeModels(cfg AgentConfig, root string) []string {

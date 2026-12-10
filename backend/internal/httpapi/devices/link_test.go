@@ -3,7 +3,7 @@ package devices
 import (
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
 )
 
 func TestConnectionBaseURLKeepsConfiguredPublicURL(t *testing.T) {

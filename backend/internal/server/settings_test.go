@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/runtimeenv"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/testexec"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/runtimeenv"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/testexec"
 )
 
 func testACPAgentCatalog(extra map[string]acp.AgentConfig) acp.AgentCatalog {
@@ -180,6 +180,7 @@ func TestMCPServerSettingsAPI(t *testing.T) {
 }
 
 func TestAgentSettingsAPIControlsEnabledACPAgents(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CODEX_HOME", t.TempDir())
 	store, err := sqlitestore.New(t.TempDir())
@@ -1054,6 +1055,7 @@ func TestMCPAuthorizeClientsUsePublicCallbackAndReturnAuthURL(t *testing.T) {
 			handler := (&Server{ModelCatalog: modelcatalog.NewService(nil), Store: store, MCP: runtime}).Handler()
 
 			req := httptest.NewRequest(http.MethodPost, "/v1/mcp/servers/"+server.ID+"/authorize", nil)
+			req.RemoteAddr = "127.0.0.1:4321"
 			req.Header.Set(clientPlatformHeader, platform)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			req.Header.Set("X-Forwarded-Host", "jaz.example.com")

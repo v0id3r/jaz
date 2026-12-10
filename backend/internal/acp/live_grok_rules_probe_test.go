@@ -14,8 +14,8 @@ import (
 	"time"
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 func TestLiveGrokRulesPromptExtensionProbe(t *testing.T) {
@@ -57,7 +57,7 @@ func TestLiveGrokRulesPromptExtensionProbe(t *testing.T) {
 			FS:   &acpschema.FileSystemCapabilities{ReadTextFile: true, WriteTextFile: true},
 		},
 	})
-	if methodID, missing := autoAuthMethod(AgentGrok, init.Result, env); methodID != "" {
+	if methodID, missing := autoAuthMethod(AgentGrok, init.Result, env, false); methodID != "" {
 		_ = probeCall(t, ctx, conn, "2", acpschema.AgentMethodAuthenticate, acpschema.AuthenticateRequest{MethodID: methodID})
 	} else if len(missing) > 0 {
 		t.Fatalf("missing auth for grok: %s", strings.Join(missing, ", "))
@@ -129,10 +129,10 @@ func TestLiveGrokManagerPromptExtensionProbe(t *testing.T) {
 	defer manager.Close()
 
 	spawned, err := manager.Spawn(ctx, SpawnRequest{
-		ACPAgent:               AgentGrok,
-		Slug:                   "grok-manager-prompt-probe",
-		ArtifactSurface:        "widget",
-		SystemPromptExtensions: promptmodule.New("manager extension marker: " + marker),
+		ACPAgent:              AgentGrok,
+		Slug:                  "grok-manager-prompt-probe",
+		ArtifactSurface:       "widget",
+		TurnContextExtensions: promptmodule.New("manager extension marker: " + marker),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -11,10 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/filepathx"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/filepathx"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestUploadAttachmentStoresServerFile(t *testing.T) {
@@ -367,7 +367,12 @@ func uploadTestAttachment(t *testing.T, handler http.Handler, sessionID, filenam
 
 func readTestAttachmentMetadata(t *testing.T, workspace, sessionID, id string) storage.Attachment {
 	t.Helper()
-	attachment, err := readAttachmentMetadata(filepath.Join(workspace, ".jaz-attachments", sessionID), id)
+	metadata, err := os.Open(filepath.Join(workspace, ".jaz-attachments", sessionID, id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metadata.Close()
+	attachment, err := readAttachmentMetadata(metadata, id)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,14 +1,16 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, linkOptions } from '@tanstack/react-router'
-import { LayoutDashboard, MessageSquare, Settings } from 'lucide-react'
+import { AppWindow, MessageSquare, Settings } from 'lucide-react'
 import { createContext, useContext, useRef, useState } from 'react'
 import { AppIcon } from '@/components/apps/AppIcon'
 import { PluginIcon } from '@/components/plugins/PluginIcon'
+import { SidebarWorkspaceSwitcher } from '@/components/sidebar/SidebarWorkspaceSwitcher'
 import { BotsGlyph } from '@/components/bots/BotAvatar'
 import type { SettingsSection } from '@/components/settings/sections'
 import { botsQuery } from '@/lib/api/bots'
 import { entrypointKey, mcpEntrypointsQuery } from '@/lib/api/mcp'
 import { pluginsQuery } from '@/lib/api/plugins'
+import { useCloudSession } from '@/lib/cloudSession'
 import { modalDialogOpen } from '@/lib/dom/modal'
 import { useWindowEvent } from '@/lib/hooks/useWindowEvent'
 
@@ -18,7 +20,7 @@ export const RAIL_WIDTH = 48
 // the rest take the whole content card.
 export const SECTIONS = [
   { to: '/bots', label: 'Bots', Icon: BotsGlyph },
-  { to: '/boards', label: 'Boards', Icon: LayoutDashboard },
+  { to: '/apps', label: 'Apps', Icon: AppWindow },
 ] as const
 
 export type RailTab = 'chat' | 'settings' | (typeof SECTIONS)[number]['to'] | `/apps/${string}/${string}` | `/plugins/${string}`
@@ -26,22 +28,27 @@ export type RailTab = 'chat' | 'settings' | (typeof SECTIONS)[number]['to'] | `/
 // Settings rides in the URL search over any page, so it outranks the path.
 export function railTab(pathname: string, settingsOpen: boolean): RailTab {
   if (settingsOpen) return 'settings'
-  const app = /^\/apps\/([^/]+\/[^/]+)/.exec(pathname)?.[1]
-  if (app) return `/apps/${app}` as RailTab
+  const mcpApp = /^\/apps\/([^/]+\/[^/]+)/.exec(pathname)?.[1]
+  if (mcpApp) return `/apps/${mcpApp}` as RailTab
   const plugin = /^\/plugins\/([^/]+)$/.exec(pathname)?.[1]
   if (plugin) return `/plugins/${plugin}`
   // Loops open from the Bots panel, so they keep it.
   const section = pathname.startsWith('/loops') ? '/bots' : pathname
-  return SECTIONS.find(({ to }) => section.startsWith(to))?.to ?? 'chat'
+  return SECTIONS.find(({ to }) => section === to || section.startsWith(`${to}/`))?.to ?? 'chat'
 }
 
 // The Chat tab returns to the thread the user left, the way switching apps
-// does; a fresh /new clears it so the tab lands back on the composer.
+// does; a fresh /new or workspace switch clears it so the tab lands back on
+// the composer instead of a previous workspace's thread.
 export function useChatLink(pathname: string) {
-  const [lastSession, setLastSession] = useState<string>()
+  const { activeWorkspaceId } = useCloudSession()
+  const [lastSession, setLastSession] = useState<{ workspaceId: string; id?: string }>({ workspaceId: activeWorkspaceId })
   const session = /^\/sessions\/([^/]+)/.exec(pathname)?.[1]
-  const current = session ?? (pathname === '/new' ? undefined : lastSession)
-  if (current !== lastSession) setLastSession(current)
+  const activeLastSession = lastSession.workspaceId === activeWorkspaceId ? lastSession.id : undefined
+  const current = session ?? (pathname === '/new' ? undefined : activeLastSession)
+  if (lastSession.workspaceId !== activeWorkspaceId || current !== lastSession.id) {
+    setLastSession({ workspaceId: activeWorkspaceId, id: current })
+  }
   return current
     ? linkOptions({ to: '/sessions/$sessionId', params: { sessionId: current } })
     : linkOptions({ to: '/new' })
@@ -132,6 +139,7 @@ export function NavRail({
 
   return (
     <nav ref={rail} aria-label="Sections" style={{ width: RAIL_WIDTH }} className="flex shrink-0 flex-col items-center gap-2 pb-2 pt-[5px] max-sm:hidden">
+      <SidebarWorkspaceSwitcher rail />
       <Link
         {...chatLink}
         data-rail-tab=""

@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestIdleProcessStopsAndItsThreadResumesTheNativeSession(t *testing.T) {
@@ -441,8 +441,10 @@ func TestACodexThreadReturnsToAModelItsPlanStoppedOfferingForAWhile(t *testing.T
 	manager := idleManager(t, acp.AgentCodex, env, "gpt-b", "")
 	ctx, id := startIdleThread(t, manager, acp.AgentCodex)
 	stopIdleProcesses(t, manager, acp.IdleTimeouts{Thread: 20 * time.Millisecond})
-	for i, list := range []string{"gpt-a", "gpt-a,gpt-b"} {
-		waitProcessGone(ctx, t, startedPIDs(t, starts)[i])
+	for _, list := range []string{"gpt-a", "gpt-a,gpt-b"} {
+		for _, pid := range startedPIDs(t, starts) {
+			waitProcessGone(ctx, t, pid)
+		}
 		offer(list)
 		if err := turn(ctx, manager, id, "offered "+list); err != nil {
 			t.Fatal(err)

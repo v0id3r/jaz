@@ -3,7 +3,7 @@ package settings
 import (
 	"testing"
 
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestDeviceSettingsPersistNormalizedPublicURL(t *testing.T) {

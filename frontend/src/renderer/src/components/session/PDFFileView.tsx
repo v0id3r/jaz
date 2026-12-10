@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { AnnotationMode, getDocument, PDFWorker, type PDFDocumentLoadingTask, type PDFDocumentProxy } from 'pdfjs-dist'
 import { EventBus, PDFFindController, PDFLinkService, PDFViewer } from 'pdfjs-dist/web/pdf_viewer.mjs'
 import PdfWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?worker'
@@ -16,10 +16,16 @@ const sources = { cMapUrl: `${folder}cmaps/`, iccUrl: `${folder}iccs/`, standard
 
 type DocumentView = { viewer: PDFViewer; document: PDFDocumentProxy; events: EventBus }
 
-export default function PDFFileView({ load, location, visible = true }: { load: (signal: AbortSignal) => Promise<ArrayBuffer>; location?: FileLocation; visible?: boolean }) {
+export default function PDFFileView({ load, resolveUrl, location, visible = true, errorAction }: {
+  load: (signal: AbortSignal) => Promise<ArrayBuffer>
+  resolveUrl?: (signal: AbortSignal) => Promise<string | null>
+  location?: FileLocation
+  visible?: boolean
+  errorAction: (error: Error) => ReactNode
+}) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
   const [view, setView] = useState<DocumentView | null>(null)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<Error | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [target, setTarget] = useState<{ page?: number; quote?: string; location?: FileLocation } | null>(null)
   const applied = useRef<typeof target>(null)
@@ -29,7 +35,7 @@ export default function PDFFileView({ load, location, visible = true }: { load: 
     if (!container) return
     const abort = new AbortController()
     const port = new PdfWorker()
-    port.addEventListener('error', () => { if (!abort.signal.aborted) setError('Couldn’t load the PDF renderer.') })
+    port.addEventListener('error', () => { if (!abort.signal.aborted) setError(new Error('Couldn’t load the PDF renderer.')) })
     const worker = PDFWorker.create({ port })
     const events = new EventBus()
     const linkService = new PDFLinkService({ eventBus: events })
@@ -39,30 +45,81 @@ export default function PDFFileView({ load, location, visible = true }: { load: 
     linkService.setViewer(viewer)
     let task: PDFDocumentLoadingTask | undefined
     let width = 0
+    // Pages first fit the panel's width and then keep a zoom the person chose.
     const fit = () => {
       const next = container.clientWidth
       if (viewer.pdfDocument && next && next !== width) {
         width = next
-        viewer.currentScaleValue = 'page-width'
+        viewer.currentScaleValue = viewer.currentScaleValue ?? 'page-width'
       }
     }
     const observer = new ResizeObserver(fit)
     observer.observe(container)
     events.on('pagesinit', fit)
-    setError('')
+    // A pinch arrives as a wheel event with Control held, as does a mouse
+    // wheel turned with Control, whose far larger steps are capped. pdf.js
+    // rounds each scale to a hundredth, so the part of a small step it drops
+    // is carried to the next.
+    let carried = 1
+    container.addEventListener('wheel', (event) => {
+      if (!event.ctrlKey) return
+      event.preventDefault()
+      const factor = Math.exp(-Math.max(-25, Math.min(25, event.deltaY)) / 100)
+      if ((carried > 1) !== (factor > 1)) carried = 1
+      const scale = viewer.currentScale
+      viewer.updateScale({ scaleFactor: carried * factor, origin: [event.clientX, event.clientY], drawingDelay: 400 })
+      carried *= factor * scale / viewer.currentScale
+    }, { passive: false, signal: abort.signal })
+    const keys: Record<string, () => void> = {
+      '=': () => viewer.increaseScale(),
+      '+': () => viewer.increaseScale(),
+      '-': () => viewer.decreaseScale(),
+      '0': () => { viewer.currentScaleValue = 'page-width' },
+    }
+    container.addEventListener('keydown', (event) => {
+      const zoom = (event.metaKey || event.ctrlKey) && !event.altKey && keys[event.key]
+      if (!zoom) return
+      event.preventDefault()
+      zoom()
+    }, { signal: abort.signal })
+    setError(null)
     setView(null)
     setTarget(null)
     applied.current = null
     void (async () => {
-      const data = new Uint8Array(await load(abort.signal))
+      let document: PDFDocumentProxy | undefined
+      const url = resolveUrl ? await resolveUrl(abort.signal).catch(() => null) : null
       if (abort.signal.aborted) return
-      task = getDocument({ data, worker, ...sources })
-      const document = await task.promise
+      if (url) {
+        try {
+          task = getDocument({
+            url,
+            worker,
+            rangeChunkSize: 65536,
+            disableAutoFetch: true,
+            disableStream: false,
+            withCredentials: false,
+            ...sources,
+          })
+          document = await task.promise
+        } catch {
+          if (abort.signal.aborted) return
+          await task?.destroy().catch(() => {})
+          task = undefined
+          if (abort.signal.aborted) return
+        }
+      }
+      if (!document) {
+        const data = new Uint8Array(await load(abort.signal))
+        if (abort.signal.aborted) return
+        task = getDocument({ data, worker, ...sources })
+        document = await task.promise
+      }
       if (abort.signal.aborted) return
       events.on('pagesinit', () => setView({ viewer, document, events }))
       viewer.setDocument(document)
       linkService.setDocument(document)
-    })().catch((error: Error) => { if (!abort.signal.aborted) setError(error.message) })
+    })().catch((error: Error) => { if (!abort.signal.aborted) setError(error) })
     return () => {
       abort.abort()
       observer.disconnect()
@@ -74,7 +131,7 @@ export default function PDFFileView({ load, location, visible = true }: { load: 
       if (task) void task.destroy().finally(closeWorker)
       else closeWorker()
     }
-  }, [container, load, attempt])
+  }, [container, load, resolveUrl, attempt])
 
   useEffect(() => {
     if (!view) return
@@ -82,7 +139,7 @@ export default function PDFFileView({ load, location, visible = true }: { load: 
     const abort = new AbortController()
     void pdfLocation(view.document, location, abort.signal).then((destination) => {
       if (!abort.signal.aborted) setTarget({ ...destination, location })
-    }).catch((error: Error) => { if (!abort.signal.aborted) setError(error.message) })
+    }).catch((error: Error) => { if (!abort.signal.aborted) setError(error) })
     return () => abort.abort()
   }, [view, location])
 
@@ -132,12 +189,13 @@ export default function PDFFileView({ load, location, visible = true }: { load: 
   }, [view, target, visible])
 
   return <div className="pdf-file-view relative h-full min-h-0 bg-bg text-ink" onKeyDownCapture={find.handleKeyDownCapture}>
-    <div ref={setContainer} tabIndex={0} className="absolute inset-0 overflow-y-auto overflow-x-hidden outline-none" role="region" aria-label="PDF document">
+    <div ref={setContainer} tabIndex={0} className="absolute inset-0 overflow-auto outline-none" role="region" aria-label="PDF document">
       <div className="pdfViewer" />
     </div>
     <FindBar find={find} />
     {error ? <div className="relative flex items-center gap-2 bg-bg px-3 py-4 text-[12px]">
-      <p role="alert" className="text-danger">{error}</p>
+      <p role="alert" className="text-danger">{error.message}</p>
+      {errorAction(error)}
       <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>Retry</Button>
     </div> : !view ? <p role="status" className="relative px-3 py-4 text-[12px] text-ink-3">Loading PDF…</p> : null}
   </div>

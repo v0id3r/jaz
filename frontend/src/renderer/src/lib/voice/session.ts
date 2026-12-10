@@ -1,4 +1,5 @@
 import type { VoiceHost } from '@/lib/voice/host'
+import { VoiceBargeInTracker } from '@/lib/voice/bargeIn'
 import { VoiceConnection } from '@/lib/voice/connection'
 import { VoiceAdmission } from '@/lib/voice/admission'
 import { VoiceTaskStream } from '@/lib/voice/taskStream'
@@ -54,11 +55,12 @@ export class VoiceSession {
     const started = performance.now()
     const trace: VoiceTrace = (stage, detail) => this.diagnostics.append({ id: crypto.randomUUID(), call_id: recorder.callId, stage, at: new Date().toISOString(), elapsed_ms: performance.now() - started, ...detail })
     const transcripts = new Set<string>()
+    const bargeIn = new VoiceBargeInTracker()
     let submit = Promise.resolve()
     let followError = ''
     const stream = new VoiceTaskStream({
       read: () => this.host.readSession(this.sessionId, abort.signal),
-      subscribe: (after, onEvent, onConnection) => this.host.subscribeSession(this.sessionId, after, onEvent, onConnection),
+      subscribe: (after, onEvent, onConnection, syncedCursor) => this.host.subscribeSession(this.sessionId, after, onEvent, onConnection, syncedCursor),
     }, recorder.callId, (text, speak, id, sourceSeq) => connection.append(text, speak, id, sourceSeq), (activity, error) => {
       this.update({ activity, ...(error || this.state.error === followError ? { error } : {}) })
       followError = error
@@ -137,7 +139,19 @@ export class VoiceSession {
         }
         if (event.type === 'transcript' || event.type === 'transcript_done') {
           const message = recorder.accept(event)
+          if (event.type === 'transcript_done' && event.role === 'assistant') {
+            bargeIn.onAssistantTurnFinished()
+          }
           if (message) {
+            if (event.type === 'transcript') {
+              const transition = bargeIn.onTranscript(message.role, message.id)
+              if (transition.bargeIn) {
+                connection.duckPlayback()
+                trace('barge_in_started', { user_turn_id: event.userTurnId })
+              } else if (transition.restorePlayback) {
+                connection.restorePlayback()
+              }
+            }
             if (!transcripts.has(message.id)) {
               trace('transcript_started', { event_id: message.id, detail: message.role })
               transcripts.add(message.id)
@@ -162,7 +176,15 @@ export class VoiceSession {
           }
           case 'turn_started':
             if (event.role === 'user') {
+              if (bargeIn.onUserTurnStarted()) {
+                connection.duckPlayback()
+                trace('barge_in_started', { user_turn_id: event.userTurnId })
+              }
               admission.begin(event.userTurnId)
+            } else if (event.role === 'assistant') {
+              if (bargeIn.onAssistantTurnStarted()) {
+                connection.restorePlayback()
+              }
             }
             break
           case 'delegation':

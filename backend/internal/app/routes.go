@@ -4,39 +4,49 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/browsercontrol"
-	"github.com/wins/jaz/backend/internal/computercontrol"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	feedcore "github.com/wins/jaz/backend/internal/feed"
-	agentsessionsapi "github.com/wins/jaz/backend/internal/httpapi/agentsessions"
-	botsapi "github.com/wins/jaz/backend/internal/httpapi/bots"
-	browserapi "github.com/wins/jaz/backend/internal/httpapi/browser"
-	canvasapi "github.com/wins/jaz/backend/internal/httpapi/canvas"
-	computerapi "github.com/wins/jaz/backend/internal/httpapi/computer"
-	deviceapi "github.com/wins/jaz/backend/internal/httpapi/devices"
-	feedapi "github.com/wins/jaz/backend/internal/httpapi/feed"
-	filesystemapi "github.com/wins/jaz/backend/internal/httpapi/filesystem"
-	hooksapi "github.com/wins/jaz/backend/internal/httpapi/hooks"
-	m365copilotapi "github.com/wins/jaz/backend/internal/httpapi/m365copilot"
-	mcpappsapi "github.com/wins/jaz/backend/internal/httpapi/mcpapps"
-	mcpsearchapi "github.com/wins/jaz/backend/internal/httpapi/mcpsearch"
-	mobilepushapi "github.com/wins/jaz/backend/internal/httpapi/mobilepush"
-	modelcapabilitiesapi "github.com/wins/jaz/backend/internal/httpapi/modelcapabilities"
-	pluginsapi "github.com/wins/jaz/backend/internal/httpapi/plugins"
-	previewapi "github.com/wins/jaz/backend/internal/httpapi/preview"
-	sessionsapi "github.com/wins/jaz/backend/internal/httpapi/sessions"
-	usageapi "github.com/wins/jaz/backend/internal/httpapi/usage"
-	voiceapi "github.com/wins/jaz/backend/internal/httpapi/voice"
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	mcpruntime "github.com/wins/jaz/backend/internal/mcp"
-	"github.com/wins/jaz/backend/internal/mobilepush"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/storage"
-	usagecore "github.com/wins/jaz/backend/internal/usage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/browsercontrol"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/computercontrol"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	feedcore "github.com/gluonfield/jaz/backend/internal/feed"
+	agentsessionsapi "github.com/gluonfield/jaz/backend/internal/httpapi/agentsessions"
+	appsapi "github.com/gluonfield/jaz/backend/internal/httpapi/apps"
+	boardsapi "github.com/gluonfield/jaz/backend/internal/httpapi/boards"
+	botsapi "github.com/gluonfield/jaz/backend/internal/httpapi/bots"
+	browserapi "github.com/gluonfield/jaz/backend/internal/httpapi/browser"
+	canvasapi "github.com/gluonfield/jaz/backend/internal/httpapi/canvas"
+	cloudapi "github.com/gluonfield/jaz/backend/internal/httpapi/cloud"
+	computerapi "github.com/gluonfield/jaz/backend/internal/httpapi/computer"
+	deviceapi "github.com/gluonfield/jaz/backend/internal/httpapi/devices"
+	feedapi "github.com/gluonfield/jaz/backend/internal/httpapi/feed"
+	filesystemapi "github.com/gluonfield/jaz/backend/internal/httpapi/filesystem"
+	hooksapi "github.com/gluonfield/jaz/backend/internal/httpapi/hooks"
+	"github.com/gluonfield/jaz/backend/internal/httpapi/localevents"
+	m365copilotapi "github.com/gluonfield/jaz/backend/internal/httpapi/m365copilot"
+	mcpappsapi "github.com/gluonfield/jaz/backend/internal/httpapi/mcpapps"
+	mcpsearchapi "github.com/gluonfield/jaz/backend/internal/httpapi/mcpsearch"
+	mobilepushapi "github.com/gluonfield/jaz/backend/internal/httpapi/mobilepush"
+	modelcapabilitiesapi "github.com/gluonfield/jaz/backend/internal/httpapi/modelcapabilities"
+	pluginsapi "github.com/gluonfield/jaz/backend/internal/httpapi/plugins"
+	previewapi "github.com/gluonfield/jaz/backend/internal/httpapi/preview"
+	sessionsapi "github.com/gluonfield/jaz/backend/internal/httpapi/sessions"
+	usageapi "github.com/gluonfield/jaz/backend/internal/httpapi/usage"
+	vaultapi "github.com/gluonfield/jaz/backend/internal/httpapi/vault"
+	voiceapi "github.com/gluonfield/jaz/backend/internal/httpapi/voice"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	"github.com/gluonfield/jaz/backend/internal/machinebridge"
+	mcpruntime "github.com/gluonfield/jaz/backend/internal/mcp"
+	"github.com/gluonfield/jaz/backend/internal/mobilepush"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	usagecore "github.com/gluonfield/jaz/backend/internal/usage"
 	"go.uber.org/fx"
 )
 
@@ -44,6 +54,7 @@ type routeDeps struct {
 	fx.In
 
 	ACP              *acp.Manager
+	Events           *sessionevents.Bus
 	Usage            usagecore.Service
 	Feed             feedcore.Service
 	ModelCatalog     *modelcatalog.Service `optional:"true"`
@@ -58,7 +69,6 @@ type routeDeps struct {
 	MCP              *mcpruntime.Manager               `optional:"true"`
 	Plugins          *plugins.Service                  `optional:"true"`
 	PluginSessions   plugins.SessionStore              `optional:"true"`
-	PluginViews      *pluginsapi.ViewHandler
 	Preview          *previewapi.Handler
 	SessionMessages  *sessionsapi.MessagesHandler
 	SessionOverview  *sessionsapi.OverviewHandler
@@ -69,24 +79,43 @@ type routeDeps struct {
 	VoiceRelay       *voiceapi.RelayHandler
 	Push             *mobilepush.Service
 	MicrosoftCopilot *m365copilotapi.Handler
+	Apps             *appsapi.Handler         `optional:"true"`
+	Vault            *vaultapi.Handler        `optional:"true"`
+	Cloud            *cloudsync.Service       `optional:"true"`
+	MachineBridge    machinebridge.Controller `optional:"true"`
+	Projects         *projects.Service
+	Instructions     instructions.Store
 }
 
 func NewRoutes(deps routeDeps) server.Routes {
+	listHandler := sessionsapi.NewListHandler(deps.Store, deps.ACP.AwaitsAnswer)
+	messagesHandler := deps.SessionMessages
+	usageService := deps.Usage
+	feedService := deps.Feed
+	activeWorkspace := func() string { return storage.LocalWorkspaceID }
+	if deps.Cloud != nil {
+		activeWorkspace = deps.Cloud.ActiveWorkspaceID
+		listHandler.WithCloud(deps.Cloud)
+		messagesHandler = messagesHandler.WithCloud(deps.Cloud)
+		usageService = usageService.WithWorkspace(deps.Cloud.ActiveWorkspaceID)
+		feedService = feedService.WithWorkspace(deps.Cloud.ActiveWorkspaceID)
+	}
 	routes := server.Routes{
+		{Pattern: "GET /v1/local/events", Handler: localevents.Stream(deps.Events, deps.ACP.HasActiveTurn)},
 		{Pattern: "GET /v1/acp/agents/{agent}/models", Handler: modelcapabilitiesapi.NewAgentModelsHandler(deps.ACP)},
 		{Pattern: "GET " + m365copilot.OAuthCallbackPath, Handler: http.HandlerFunc(deps.MicrosoftCopilot.Callback)},
 		{Pattern: "POST /v1/filesystem/dirs", Handler: http.HandlerFunc(filesystemapi.CreateDirectory)},
-		{Pattern: "GET /v1/sessions", Handler: sessionsapi.NewListHandler(deps.Store, deps.ACP.AwaitsAnswer)},
+		{Pattern: "GET /v1/sessions", Handler: listHandler},
+		{Pattern: "GET /v1/threads", Handler: httpHandlerFunc(listHandler.CanonicalList)},
 		{Pattern: "PUT /v1/sessions/{session}/agent/config", Handler: http.HandlerFunc(deps.AgentSession.SetConfig)},
 		{Pattern: "PUT /v1/sessions/{session}/mcp/discovery", Handler: http.HandlerFunc(deps.AgentSession.SetMCPDiscovery)},
 		{Pattern: "POST /v1/sessions/{session}/agent/tasks/{task}/stop", Handler: http.HandlerFunc(deps.AgentSession.StopTask)},
 		{Pattern: "POST /v1/sessions/{session}/agent/tools/{tool}/cancel", Handler: http.HandlerFunc(deps.AgentSession.CancelTool)},
 		{Pattern: "POST /v1/sessions/{session}/agent/input", Handler: http.HandlerFunc(deps.AgentSession.Input)},
-		{Pattern: "GET /v1/sessions/{session}/messages", Handler: deps.SessionMessages},
+		{Pattern: "GET /v1/sessions/{session}/messages", Handler: messagesHandler},
+		{Pattern: "GET /v1/threads/{id}/messages", WorkspaceAdapter: true, Handler: httpHandlerFunc(messagesHandler.CanonicalHistory)},
 		{Pattern: "GET /v1/sessions/{session}/overview", Handler: deps.SessionOverview},
-		{Pattern: "POST /v1/sessions/{session}/plugin-views", Handler: http.HandlerFunc(deps.PluginViews.Open)},
-		{Pattern: "GET /v1/sessions/{session}/plugin-views/state", Handler: http.HandlerFunc(deps.PluginViews.State)},
-		{Pattern: "PUT /v1/sessions/{session}/plugin-views/state", Handler: http.HandlerFunc(deps.PluginViews.SaveState)},
+		{Pattern: "GET /v1/sessions/{session}/active-children", Handler: deps.SessionOverview.ActiveChildren(activeWorkspace)},
 		{Pattern: "DELETE /v1/sessions/{session}/goal", Handler: deps.SessionGoal},
 		{Pattern: "GET /v1/sessions/{session}/canvas", Handler: http.HandlerFunc(deps.Canvas.Get)},
 		{Pattern: "PATCH /v1/sessions/{session}/canvas", Handler: http.HandlerFunc(deps.Canvas.Patch)},
@@ -95,13 +124,16 @@ func NewRoutes(deps routeDeps) server.Routes {
 		{Pattern: "GET /v1/settings/voice", Handler: http.HandlerFunc(deps.Voice.Settings)},
 		{Pattern: "PUT /v1/settings/voice", Handler: http.HandlerFunc(deps.Voice.Settings)},
 		{Pattern: "POST /v1/voice/connect", Handler: http.HandlerFunc(deps.Voice.Connect)},
+		{Pattern: "POST /v1/voice/prewarm", Handler: http.HandlerFunc(deps.Voice.Prewarm)},
 		{Pattern: "GET /v1/voice/desktop", Handler: http.HandlerFunc(deps.VoiceRelay.Desktop)},
 		{Pattern: "GET /v1/voice/claude/status", Handler: http.HandlerFunc(deps.VoiceRelay.Status)},
 		{Pattern: "GET /v1/sessions/{session}/voice/claude", Handler: http.HandlerFunc(deps.VoiceRelay.Call)},
 		{Pattern: "POST /v1/sessions/{session}/voice/transcript", Handler: http.HandlerFunc(deps.Voice.Transcript)},
 		{Pattern: "POST /v1/sessions/{session}/voice/diagnostics", Handler: http.HandlerFunc(deps.Voice.Diagnostics)},
+		{Pattern: "POST /v1/threads/{session}/voice/transcript", Handler: http.HandlerFunc(deps.Voice.Transcript)},
+		{Pattern: "POST /v1/threads/{session}/voice/diagnostics", Handler: http.HandlerFunc(deps.Voice.Diagnostics)},
 	}
-	routes = append(routes, usageRoutes(deps.Usage, deps.ACP)...)
+	routes = append(routes, usageRoutes(usageService, deps.ACP)...)
 	push := mobilepushapi.Handler{Service: deps.Push}
 	routes = append(routes,
 		server.Route{Pattern: "GET /v1/mobile/push", Handler: http.HandlerFunc(push.Status)},
@@ -115,7 +147,7 @@ func NewRoutes(deps routeDeps) server.Routes {
 		server.Route{Pattern: "GET /v1/notifications/stream", Handler: http.HandlerFunc(push.Stream)},
 	)
 	routes = appendPluginRoutes(routes, deps.Plugins, deps.PluginSessions, deps.MCP, deps.Config)
-	routes = append(routes, feedRoutes(deps.Feed)...)
+	routes = append(routes, feedRoutes(feedService)...)
 	routes = append(routes, modelCapabilityRoutes(deps.ModelCatalog)...)
 	routes = appendDeviceRoutes(routes, deps.Devices, deps.Store, deps.Config, deps.Jaz.Devices.DisablePairing)
 	if deps.Computer != nil && deps.ComputerSettings != nil {
@@ -127,7 +159,70 @@ func NewRoutes(deps routeDeps) server.Routes {
 	}
 	routes = appendBrowserRoutes(routes, deps.BrowserSettings, deps.Browser, deps.Store)
 	routes = appendMCPRoutes(routes, deps.MCP)
+	routes = appendAppsRoutes(routes, deps.Apps)
+	routes = appendVaultRoutes(routes, deps.Vault)
+	routes = appendCloudRoutes(routes, deps.Cloud, deps.MachineBridge)
+	routes = append(routes, projectRoutes(deps.Projects, deps.Instructions, deps.Cloud, deps.MachineBridge)...)
+	if deps.Cloud != nil {
+		handler := cloudapi.NewMCPHandler(deps.Cloud, deps.Store)
+		routes = append(routes, server.Route{Pattern: "POST " + serverconfig.CloudMCPPath, Handler: handler})
+	}
 	return append(routes, server.Route{Pattern: "/v1/preview/", Handler: deps.Preview})
+}
+
+func NewThreadRoutes(reactions *sessionsapi.ReactionsHandler, views *pluginsapi.ViewHandler) server.ThreadRoutes {
+	view := func(pattern string, handle http.HandlerFunc) server.ThreadRoute {
+		return server.ThreadRoute{Pattern: pattern, Handle: func(w http.ResponseWriter, r *http.Request, session storage.Session) {
+			r.SetPathValue("id", session.ID)
+			handle(w, r)
+		}}
+	}
+	return server.ThreadRoutes{
+		{Pattern: "POST /v1/sessions/{id}/messages/{message}/reactions", Handle: reactions.Change},
+		{Pattern: "POST /v1/threads/{id}/messages/{message}/reactions", Handle: reactions.Change},
+		view("GET /v1/threads/{id}/plugin-views", views.List),
+		view("POST /v1/threads/{id}/plugin-views", views.Open),
+		view("GET /v1/threads/{id}/plugin-views/state", views.State),
+		view("PUT /v1/threads/{id}/plugin-views/state", views.SaveState),
+		view("POST /v1/sessions/{id}/plugin-views", views.Open),
+		view("GET /v1/sessions/{id}/plugin-views/state", views.State),
+		view("PUT /v1/sessions/{id}/plugin-views/state", views.SaveState),
+	}
+}
+
+func appendCloudRoutes(routes server.Routes, cloud *cloudsync.Service, bridge machinebridge.Controller) server.Routes {
+	if cloud == nil {
+		return routes
+	}
+	h := cloudapi.NewHandler(cloud).WithMachineBridge(bridge)
+	return append(routes,
+		server.Route{Pattern: "GET /v1/cloud/status", Handler: httpHandlerFunc(h.Status)},
+		server.Route{Pattern: "GET /v1/cloud/machine-bridge", Handler: httpHandlerFunc(h.MachineBridgeStatus)},
+		server.Route{Pattern: "PUT /v1/cloud/machine-bridge", Handler: httpHandlerFunc(h.UpdateMachineBridge)},
+		server.Route{Pattern: "POST /v1/cloud/connect", Handler: httpHandlerFunc(h.Connect)},
+		server.Route{Pattern: "POST /v1/cloud/switch", Handler: httpHandlerFunc(h.Switch)},
+		server.Route{Pattern: "POST /v1/cloud/disconnect", Handler: httpHandlerFunc(h.Disconnect)},
+		server.Route{Pattern: "POST /v1/cloud/sync", Handler: httpHandlerFunc(h.Sync)},
+		server.Route{Pattern: "GET /v1/acp/profiles", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "PUT /v1/acp/profiles/{agent}", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "DELETE /v1/acp/profiles/{agent}", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "POST /v1/acp/profiles/{agent}/refresh", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "POST /v1/acp/profiles/{agent}/login", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "GET /v1/acp/profiles/{agent}/login/{id}", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "POST /v1/acp/profiles/{agent}/login/{id}/complete", Handler: httpHandlerFunc(h.ACPProfiles)},
+		server.Route{Pattern: "GET /v1/auth/me", WorkspaceAdapter: true, Handler: httpHandlerFunc(h.Me)},
+		server.Route{Pattern: "GET /v1/models", WorkspaceAdapter: true, Handler: httpHandlerFunc(h.ListModels)},
+		server.Route{Pattern: "GET /v1/machines", WorkspaceAdapter: true, Handler: httpHandlerFunc(h.ListMachines)},
+		server.Route{Pattern: "GET /v1/members", Handler: httpHandlerFunc(h.ListMembers)},
+		server.Route{Pattern: "POST /v1/members", Handler: httpHandlerFunc(h.CreateMember)},
+		server.Route{Pattern: "PATCH /v1/members/{id}", Handler: httpHandlerFunc(h.UpdateMember)},
+		server.Route{Pattern: "DELETE /v1/members/{id}", Handler: httpHandlerFunc(h.DeleteMember)},
+		server.Route{Pattern: "POST /v1/spaces/{id}/members", Handler: httpHandlerFunc(h.AddSpaceMember)},
+		server.Route{Pattern: "GET /v1/usage/summary", Handler: httpHandlerFunc(h.UsageSummary)},
+		server.Route{Pattern: "POST /v1/runs/{run_id}/uploads/presign", Handler: httpHandlerFunc(h.PresignUpload)},
+		server.Route{Pattern: "POST /v1/runs/{run_id}/uploads/commit", Handler: httpHandlerFunc(h.CommitUpload)},
+		server.Route{Pattern: "GET /v1/runs/{run_id}/files/{path...}", WorkspaceAdapter: true, Handler: httpHandlerFunc(h.ProxyRunFile)},
+	)
 }
 
 func modelCapabilityRoutes(catalog *modelcatalog.Service) server.Routes {
@@ -153,6 +248,44 @@ func appendMCPRoutes(routes server.Routes, mcp *mcpruntime.Manager) server.Route
 		server.Route{Pattern: "GET /v1/mcp/apps/{server}/resource", Handler: httpHandlerFunc(handler.Resource)},
 		server.Route{Pattern: "POST /v1/mcp/apps/{server}/tools/call", Handler: httpHandlerFunc(handler.CallTool)},
 		server.Route{Pattern: "GET /v1/search/connections", Handler: mcpsearchapi.NewHandler(mcp)},
+	)
+}
+
+func appendAppsRoutes(routes server.Routes, h *appsapi.Handler) server.Routes {
+	if h == nil {
+		return routes
+	}
+	return append(routes,
+		server.Route{Pattern: "GET /v1/org/app-policies", Handler: httpHandlerFunc(h.GetPolicy)},
+		server.Route{Pattern: "PUT /v1/org/app-policies", Handler: httpHandlerFunc(h.PutPolicy)},
+		server.Route{Pattern: "GET /v1/apps", Handler: httpHandlerFunc(h.List)},
+		server.Route{Pattern: "POST /v1/apps", Handler: httpHandlerFunc(h.Create)},
+		server.Route{Pattern: "POST /v1/apps/drafts", Handler: httpHandlerFunc(h.CreateDraft)},
+		server.Route{Pattern: "GET /v1/apps/{id}", Handler: httpHandlerFunc(h.Get)},
+		server.Route{Pattern: "PUT /v1/apps/{id}", Handler: httpHandlerFunc(h.Put)},
+		server.Route{Pattern: "PATCH /v1/apps/{id}", Handler: httpHandlerFunc(h.Patch)},
+		server.Route{Pattern: "PUT /v1/apps/{id}/acl", Handler: httpHandlerFunc(h.Patch)},
+		server.Route{Pattern: "DELETE /v1/apps/{id}", Handler: httpHandlerFunc(h.Delete)},
+		server.Route{Pattern: "POST /v1/apps/{id}/remix", Handler: httpHandlerFunc(h.CopyToThread)},
+		server.Route{Pattern: "POST /v1/apps/{id}/ticket", Handler: httpHandlerFunc(h.IssueTicket)},
+		server.Route{Pattern: "GET /v1/apps/{id}/kv", Handler: httpHandlerFunc(h.ListKV)},
+		server.Route{Pattern: "GET /v1/apps/{id}/kv/{key}", Handler: httpHandlerFunc(h.GetKV)},
+		server.Route{Pattern: "PUT /v1/apps/{id}/kv/{key}", Handler: httpHandlerFunc(h.PutKV)},
+		server.Route{Pattern: "DELETE /v1/apps/{id}/kv/{key}", Handler: httpHandlerFunc(h.DeleteKV)},
+		server.Route{Pattern: "POST /v1/apps/{id}/ai/complete", Handler: httpHandlerFunc(h.AIComplete)},
+		server.Route{Pattern: "POST /v1/apps/{id}/tools/call", Handler: httpHandlerFunc(h.CallTool)},
+	)
+}
+
+func appendVaultRoutes(routes server.Routes, h *vaultapi.Handler) server.Routes {
+	if h == nil {
+		return routes
+	}
+	return append(routes,
+		server.Route{Pattern: "GET /v1/vault/items", Handler: httpHandlerFunc(h.List)},
+		server.Route{Pattern: "POST /v1/vault/items", Handler: httpHandlerFunc(h.Create)},
+		server.Route{Pattern: "PATCH /v1/vault/items/{id}", Handler: httpHandlerFunc(h.Update)},
+		server.Route{Pattern: "DELETE /v1/vault/items/{id}", Handler: httpHandlerFunc(h.Delete)},
 	)
 }
 
@@ -250,10 +383,21 @@ func appendBrowserRoutes(routes server.Routes, settings *BrowserSettingsHandler,
 	return routes
 }
 
+func BoardRoutes(handler *boardsapi.Handler) server.Routes {
+	return server.Routes{
+		{Pattern: "GET /v1/apps/{id}/board", Handler: httpHandlerFunc(handler.Get)},
+		{Pattern: "PATCH /v1/apps/{id}/board", Handler: httpHandlerFunc(handler.Patch)},
+		{Pattern: "POST /v1/apps/{id}/board/tiles", Handler: httpHandlerFunc(handler.AddTiles)},
+		{Pattern: "DELETE /v1/apps/{id}/board/tiles/{app}", Handler: httpHandlerFunc(handler.RemoveTile)},
+		{Pattern: "POST /v1/apps/{id}/tile-feedback", Handler: httpHandlerFunc(handler.TileFeedback)},
+	}
+}
+
 func BotRoutes(handler *botsapi.Handler) server.Routes {
 	return server.Routes{
 		{Pattern: "GET /v1/bots/events", Handler: httpHandlerFunc(handler.Events)},
 		{Pattern: "GET /v1/bots", Handler: httpHandlerFunc(handler.List)},
+		{Pattern: "GET /v1/bots/primary", Handler: httpHandlerFunc(handler.Primary)},
 		{Pattern: "POST /v1/bots", Handler: httpHandlerFunc(handler.Create)},
 		{Pattern: "POST /v1/bots/groups", Handler: httpHandlerFunc(handler.CreateGroup)},
 		{Pattern: "PUT /v1/bots/pins", Handler: httpHandlerFunc(handler.Pin)},
@@ -280,10 +424,24 @@ func HookRoute(handler *hooksapi.Handler) server.PublicRoute {
 	}
 }
 
-func NewPublicRoutes(handler *previewapi.Handler) server.PublicRoutes {
-	return server.PublicRoutes{
-		{Match: handler.IsPublicHostRequest, Handler: handler},
+type publicRoutesDeps struct {
+	fx.In
+
+	Preview *previewapi.Handler
+	Apps    *appsapi.Handler `optional:"true"`
+}
+
+func NewPublicRoutes(deps publicRoutesDeps) server.PublicRoutes {
+	routes := server.PublicRoutes{
+		{Match: deps.Preview.IsPublicHostRequest, Handler: deps.Preview},
 	}
+	if deps.Apps != nil {
+		routes = append(routes, server.PublicRoute{
+			Match:   appsapi.IsAppContentRequest,
+			Handler: httpHandlerFunc(deps.Apps.ServeContent),
+		})
+	}
+	return routes
 }
 
 type httpHandlerFunc func(http.ResponseWriter, *http.Request)

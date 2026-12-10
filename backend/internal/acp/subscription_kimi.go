@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/processenv"
-	"github.com/wins/jaz/backend/internal/subprocess"
+	"github.com/gluonfield/jaz/backend/internal/processenv"
+	"github.com/gluonfield/jaz/backend/internal/subprocess"
 )
 
 func kimiSubscriptionIdentity(data []byte) [32]byte {

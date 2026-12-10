@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/plugins/manifest"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/plugins/manifest"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type RepositoryInput struct {
@@ -24,6 +24,20 @@ type RepositoryInput struct {
 	PluginID   string   `json:"plugin_id,omitempty"`
 	SourceID   string   `json:"source_id,omitempty"`
 	AutoUpdate bool     `json:"auto_update,omitempty"`
+}
+
+func (src Source) installInput(pluginID string) RepositoryInput {
+	input := RepositoryInput{
+		Repository: src.Repository,
+		Ref:        src.Ref,
+		PluginID:   pluginID,
+		SourceID:   src.ID,
+		AutoUpdate: src.AutoUpdate,
+	}
+	if src.Path != "" {
+		input.Paths = []string{src.Path}
+	}
+	return input
 }
 
 type SkippedPlugin struct {
@@ -126,10 +140,11 @@ func (s *Store) cloneCheckout(ctx context.Context, input RepositoryInput) (workD
 	if strings.HasPrefix(input.Ref, "-") || strings.ContainsAny(input.Ref, "\x00\r\n:") {
 		return "", "", "", "", fmt.Errorf("%w: invalid Git ref", ErrInvalid)
 	}
-	if err = os.MkdirAll(s.dir, 0o755); err != nil {
+	dir, _ := s.workspaceDirs()
+	if err = os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", "", "", err
 	}
-	workDir, err = os.MkdirTemp(s.dir, ".install-")
+	workDir, err = os.MkdirTemp(dir, ".install-")
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -171,6 +186,7 @@ func (s *Store) InspectSource(ctx context.Context, input RepositoryInput) (stora
 		return storage.PluginSourceRecord{}, nil, err
 	}
 	defer os.RemoveAll(work)
+	_, dataDir := s.workspaceDirs()
 	var entries []MarketplaceEntry
 	isMarketplace := false
 	if len(input.Paths) > 0 {
@@ -179,7 +195,7 @@ func (s *Store) InspectSource(ctx context.Context, input RepositoryInput) (stora
 			if err != nil {
 				return storage.PluginSourceRecord{}, nil, fmt.Errorf("%w: path %q: %v", ErrInvalid, sub, err)
 			}
-			plugin, err := readPackage(resolved, s.dataDir, nil)
+			plugin, err := readPackage(resolved, dataDir, nil)
 			if err != nil {
 				return storage.PluginSourceRecord{}, nil, err
 			}
@@ -199,6 +215,7 @@ func (s *Store) InspectSource(ctx context.Context, input RepositoryInput) (stora
 	}
 	now := time.Now().UTC()
 	record := storage.PluginSourceRecord{
+		WorkspaceID:   s.ActiveWorkspaceID(),
 		ID:            sourceIDFor(repoURL, strings.TrimSpace(input.Ref)),
 		Repository:    strings.TrimSpace(input.Repository),
 		URL:           repoURL,
@@ -211,6 +228,7 @@ func (s *Store) InspectSource(ctx context.Context, input RepositoryInput) (stora
 		CheckedAt:     now,
 		UpdatedAt:     now,
 	}
+	record.CatalogImportKey = catalogImportKey(record)
 	return record, entries, nil
 }
 
@@ -225,7 +243,7 @@ func (s *Store) Update(ctx context.Context, pluginID string) (InstallResult, err
 	if s.stateStore == nil {
 		return InstallResult{}, fmt.Errorf("%w: plugin state store unavailable", ErrInvalid)
 	}
-	state, ok, err := s.stateStore.GetPluginState(ctx, pluginID)
+	state, ok, err := s.stateStore.GetPluginState(ctx, s.ActiveWorkspaceID(), pluginID)
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -253,6 +271,7 @@ func (s *Store) installRepository(ctx context.Context, input RepositoryInput, wa
 	}
 	defer os.RemoveAll(work)
 
+	_, dataDir := s.workspaceDirs()
 	var prepared []preparedPlugin
 	var skipped []SkippedPlugin
 	var entries []MarketplaceEntry
@@ -262,7 +281,7 @@ func (s *Store) installRepository(ctx context.Context, input RepositoryInput, wa
 			if err != nil {
 				return result, fmt.Errorf("%w: path %q: %v", ErrInvalid, sub, err)
 			}
-			plugin, err := readPackage(resolved, s.dataDir, nil)
+			plugin, err := readPackage(resolved, dataDir, nil)
 			if err != nil {
 				return result, err
 			}
@@ -285,17 +304,9 @@ func (s *Store) installRepository(ctx context.Context, input RepositoryInput, wa
 		}
 		if len(selected) == 0 {
 			for _, entry := range entries {
-				if entry.ID == wanted && entry.Repository != "" && entry.Repository != strings.TrimSpace(input.Repository) {
-					var subpaths []string
-					if entry.Path != "" {
-						subpaths = []string{entry.Path}
-					}
-					return s.installRepository(ctx, RepositoryInput{
-						Repository: entry.Repository,
-						Ref:        entry.Ref,
-						Paths:      subpaths,
-						SourceID:   input.SourceID,
-					}, wanted, expectedCommit)
+				if entry.ID == wanted && entry.InstallRepo != "" && entry.InstallRepo != strings.TrimSpace(input.Repository) {
+					source := Source{ID: input.SourceID, Repository: entry.InstallRepo, Ref: entry.Ref, Path: entry.Path}
+					return s.installRepository(ctx, source.installInput(wanted), wanted, expectedCommit)
 				}
 			}
 			return result, fmt.Errorf("%w: plugin %q not found in repository", ErrInvalid, wanted)
@@ -327,7 +338,7 @@ func (s *Store) installRepository(ctx context.Context, input RepositoryInput, wa
 		prepared[i].source = &src
 		prepared[i].expected = expectedCommit
 	}
-	prepared, err = stagePackages(checkout, prepared, filepath.Join(work, "ready"), s.dataDir)
+	prepared, err = stagePackages(checkout, prepared, filepath.Join(work, "ready"), dataDir)
 	if err != nil {
 		return result, err
 	}

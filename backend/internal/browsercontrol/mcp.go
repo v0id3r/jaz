@@ -8,8 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/mcpsession"
 )
 
 const (
@@ -357,7 +357,11 @@ func formInputSchema() map[string]any {
 			},
 			"value": map[string]any{
 				"description": "String, number, or boolean value to set.",
-				"type":        []string{"string", "number", "boolean"},
+				"anyOf": []map[string]any{
+					{"type": "string"},
+					{"type": "number"},
+					{"type": "boolean"},
+				},
 			},
 		},
 	}

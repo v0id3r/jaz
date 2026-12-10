@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,13 +12,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/widgets"
+	"github.com/charmbracelet/log"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/apps"
+	"github.com/gluonfield/jaz/backend/internal/boards"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestLoopAPIAndManualRun(t *testing.T) {
@@ -175,9 +180,6 @@ func TestLoopAPICarriesReasoningEffortAndDirectory(t *testing.T) {
 	if spawned.SourceID != run.ID {
 		t.Fatalf("spawn source id = %q, run id = %q", spawned.SourceID, run.ID)
 	}
-	if !strings.Contains(strings.Join(spawned.SystemPromptExtensions, "\n"), "Scheduled Jaz loop run.") {
-		t.Fatalf("spawn system prompt extensions missing loop context:\n%v", spawned.SystemPromptExtensions)
-	}
 }
 
 func TestACPLoopRunCreatesHiddenThreadAndFinishesFromCallback(t *testing.T) {
@@ -214,9 +216,6 @@ func TestACPLoopRunCreatesHiddenThreadAndFinishesFromCallback(t *testing.T) {
 	manager.mu.Unlock()
 	if spawned.SourceType != storage.SourceLoopRun || spawned.SourceID != run.ID {
 		t.Fatalf("spawn source = %#v", spawned)
-	}
-	if !strings.Contains(strings.Join(spawned.SystemPromptExtensions, "\n"), "Memory: "+loop.MemoryPath) {
-		t.Fatalf("system prompt extensions missing memory path %q:\n%v", loop.MemoryPath, spawned.SystemPromptExtensions)
 	}
 	session := sessionForRun(t, store, run.ID)
 	if session.ID != sent.Session {
@@ -350,8 +349,8 @@ func sessionForRun(t *testing.T, store *sqlitestore.Store, runID string) storage
 	return storage.Session{}
 }
 
-func TestTurnEndFailsAWidgetRunThatPublishedNothing(t *testing.T) {
-	srv, widgetService, store, loop, run := newWidgetLoopFinishTest(t, "thread-unpublished")
+func TestTurnEndFailsABoardRunThatPublishedNothing(t *testing.T) {
+	srv, boardService, store, loop, run := newBoardLoopFinishTest(t, "thread-unpublished")
 
 	srv.HandleACPTurnFinished(context.Background(), acp.Job{ID: run.ThreadID, State: acp.StateIdle})
 
@@ -359,21 +358,21 @@ func TestTurnEndFailsAWidgetRunThatPublishedNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Status != loops.RunStatusError || !strings.Contains(stored.Error, "visualise_publish_widget") {
+	if stored.Status != loops.RunStatusError || !strings.Contains(stored.Error, "publish_app") {
 		t.Fatalf("run = %+v", stored)
 	}
-	widget, _, _, err := widgetService.StateForLoop(loop.ID)
+	loopApp, _, err := boardService.StateForLoop(context.Background(), loop.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(widget.LastError, "visualise_publish_widget") {
-		t.Fatalf("widget last error = %q", widget.LastError)
+	if !strings.Contains(loopApp.LastError, "publish_app") {
+		t.Fatalf("tile last error = %q", loopApp.LastError)
 	}
 }
 
-func TestTurnEndFailsAWidgetRunThatOnlyWroteTheFile(t *testing.T) {
-	srv, widgetService, store, loop, run := newWidgetLoopFinishTest(t, "thread-file-without-publish")
-	path := widgets.WidgetFilePath(loop)
+func TestTurnEndFailsABoardRunThatOnlyWroteTheFile(t *testing.T) {
+	srv, _, store, loop, run := newBoardLoopFinishTest(t, "thread-file-without-publish")
+	path := boards.AppFilePath(loop)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -387,21 +386,17 @@ func TestTurnEndFailsAWidgetRunThatOnlyWroteTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Status != loops.RunStatusError || !strings.Contains(stored.Error, "visualise_publish_widget") {
+	if stored.Status != loops.RunStatusError || !strings.Contains(stored.Error, "publish_app") {
 		t.Fatalf("run = %+v", stored)
 	}
-	state, err := widgetService.RunPublishState(loop.ID, run.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Published || state.Widget.CurrentVersion != 0 {
-		t.Fatalf("publish state = %+v", state)
+	if app, err := store.GetAppByLoop(context.Background(), loop.ID); err != nil || app.CurrentVersion != 0 {
+		t.Fatalf("writing the file alone published an app: %+v (%v)", app, err)
 	}
 }
 
-func TestTurnEndAcceptsAWidgetRunThatPublished(t *testing.T) {
-	srv, widgetService, store, loop, run := newWidgetLoopFinishTest(t, "thread-published")
-	if _, _, err := widgetService.Publish(loop, run.ID, widgets.PublishInput{HTML: "<p>ok</p>"}); err != nil {
+func TestTurnEndAcceptsABoardRunThatPublished(t *testing.T) {
+	srv, boardService, store, loop, run := newBoardLoopFinishTest(t, "thread-published")
+	if _, err := boardService.Publish(context.Background(), loop, run.ID, run.ThreadID, boards.PublishInput{HTML: "<p>ok</p>"}); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 
@@ -416,7 +411,7 @@ func TestTurnEndAcceptsAWidgetRunThatPublished(t *testing.T) {
 	}
 }
 
-func newWidgetLoopFinishTest(t *testing.T, threadID string) (*Server, *widgets.Service, *sqlitestore.Store, loops.Loop, loops.Run) {
+func newBoardLoopFinishTest(t *testing.T, threadID string) (*Server, *boards.Service, *sqlitestore.Store, loops.Loop, loops.Run) {
 	t.Helper()
 	store, err := sqlitestore.New(t.TempDir())
 	if err != nil {
@@ -426,12 +421,12 @@ func newWidgetLoopFinishTest(t *testing.T, threadID string) (*Server, *widgets.S
 	now := time.Now().UTC()
 	loop := loops.Loop{
 		ID:         store.NewLoopID(),
-		Name:       "Widget loop",
+		Name:       "Board loop",
 		Prompt:     "update",
 		Schedule:   loops.Schedule{Kind: loops.ScheduleCron, Expr: "0 9 * * *", Timezone: "UTC"},
 		Status:     loops.StatusActive,
 		Runtime:    loops.RuntimeACP,
-		MemoryPath: filepath.Join(t.TempDir(), "widget-loop", "memory.md"),
+		MemoryPath: filepath.Join(t.TempDir(), "board-loop", "memory.md"),
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
@@ -462,14 +457,127 @@ func newWidgetLoopFinishTest(t *testing.T, threadID string) (*Server, *widgets.S
 	if err := store.StartSessionTurn(session.ID, storage.Turn{Output: &storage.TurnOutput{Run: run.ID}}); err != nil {
 		t.Fatal(err)
 	}
-	widgetService := widgets.NewService(store, nil)
-	board, err := widgetService.CreateBoard("Desk")
+	boardService, appService := newBoardServiceForTest(store)
+	board, err := appService.CreateBoard(context.Background(), "Desk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := widgetService.AssignLoopBoards(loop, []string{board.ID}); err != nil {
+	if err := boardService.AssignLoopBoards(context.Background(), loop, []string{board.ID}); err != nil {
 		t.Fatal(err)
 	}
-	loopService := loops.NewService(store, nil, nil, loops.WithRunCheck(widgetService.RequireRunPublished))
-	return &Server{Store: store, Loops: loopService, Locks: sessionlock.New(), Events: sessionevents.New()}, widgetService, store, loop, run
+	loopService := loops.NewService(store, nil, nil, loops.WithRunCheck(boardService.RequireRunPublished))
+	return &Server{Store: store, Loops: loopService, Locks: sessionlock.New(), Events: sessionevents.New()}, boardService, store, loop, run
+}
+
+func newBoardServiceForTest(store *sqlitestore.Store) (*boards.Service, *apps.Service) {
+	appService := apps.NewService(store, store, nil, nil, store.RootDir(), store.RootDir())
+	local := func() string { return storage.LocalWorkspaceID }
+	return boards.NewService(store, local, log.New(io.Discard)).WithApps(appService), appService
+}
+
+func TestLoopAPIPutsTheLoopOnBoardsAndTakesItOff(t *testing.T) {
+	store, err := sqlitestore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	boardService, appService := newBoardServiceForTest(store)
+	srv := &Server{Store: store, Boards: boardService, Loops: newLoopServiceForTest(store, &fakeLoopExecutor{started: make(chan loops.Run, 1)})}
+	ctx := context.Background()
+	board, err := appService.CreateBoard(ctx, "Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s %s = %d: %s", method, path, res.Code, res.Body.String())
+		}
+		return res
+	}
+
+	var loop loops.Loop
+	created := call(http.MethodPost, "/v1/loops", `{"name":"Inbox","prompt":"p","schedule":{"kind":"cron","expr":"0 9 * * *","timezone":"UTC"},"runtime":"acp","board_ids":["`+board.ID+`"]}`)
+	if err := json.Unmarshal(created.Body.Bytes(), &loop); err != nil {
+		t.Fatal(err)
+	}
+	var detail struct {
+		BoardIDs []string `json:"board_ids"`
+	}
+	if err := json.Unmarshal(call(http.MethodGet, "/v1/loops/"+loop.ID, "").Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.BoardIDs) != 1 || detail.BoardIDs[0] != board.ID {
+		t.Fatalf("loop board_ids = %v", detail.BoardIDs)
+	}
+	view, err := boardService.View(ctx, board.ID)
+	if err != nil || len(view.Tiles) != 1 || view.Tiles[0].Loop == nil || view.Tiles[0].Loop.ID != loop.ID {
+		t.Fatalf("board after create = %+v (%v)", view, err)
+	}
+
+	call(http.MethodPatch, "/v1/loops/"+loop.ID, `{"board_ids":[]}`)
+	if view, err := boardService.View(ctx, board.ID); err != nil || len(view.Tiles) != 0 {
+		t.Fatalf("board after unassign = %+v (%v)", view, err)
+	}
+	if res := call(http.MethodGet, "/v1/loops/"+loop.ID, ""); !strings.Contains(res.Body.String(), `"board_ids":[]`) {
+		t.Fatalf("an unassigned loop must report an empty board list: %s", res.Body.String())
+	}
+
+	// Deleting the loop takes its tile off the board.
+	call(http.MethodPatch, "/v1/loops/"+loop.ID, `{"board_ids":["`+board.ID+`"]}`)
+	call(http.MethodDelete, "/v1/loops/"+loop.ID, "")
+	if view, err := boardService.View(ctx, board.ID); err != nil || len(view.Tiles) != 0 {
+		t.Fatalf("board after loop delete = %+v (%v)", view, err)
+	}
+}
+
+func TestLoopAPIFilesRoutinesInProjects(t *testing.T) {
+	store, err := sqlitestore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	projectService := projects.New(runtimefiles.New(store.RootDir()), store, sessionevents.New())
+	executor := &fakeLoopExecutor{started: make(chan loops.Run, 1)}
+	service := loops.NewService(store, executor, nil, loops.WithProjects(projectService))
+	handler := (&Server{Store: store, Loops: service}).Handler()
+	call := func(method, path, body string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("%s %s = %d %s, want %d", method, path, res.Code, res.Body, status)
+		}
+		return res.Body.String()
+	}
+	project, err := projectService.Create(t.Context(), projects.Project{Name: "Pumps"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routine := func(space string) string {
+		return `{"name":"Quotes","prompt":"chase quotes","runtime":"acp","schedule":{"kind":"cron","expr":"0 * * * *","timezone":"UTC"},"space_id":"` + space + `"}`
+	}
+	var created loops.Loop
+	if err := json.Unmarshal([]byte(call("POST", "/v1/loops", routine(project.ID), 200)), &created); err != nil || created.SpaceID != project.ID {
+		t.Fatalf("created = %+v, %v", created, err)
+	}
+	if listed := call("GET", "/v1/loops?space_id="+project.ID, "", 200); !strings.Contains(listed, created.ID) {
+		t.Fatalf("project routines = %s", listed)
+	}
+	if listed := call("GET", "/v1/loops?space_id=other", "", 200); strings.Contains(listed, created.ID) {
+		t.Fatalf("other project lists the routine: %s", listed)
+	}
+	call("POST", "/v1/loops", routine("missing"), 404)
+	paused := true
+	if _, err := projectService.Update(t.Context(), project.ID, projects.Patch{Paused: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/v1/loops", routine(project.ID), 409)
+	if refused := call("POST", "/v1/loops/"+created.ID+"/run", "", 409); !strings.Contains(refused, "project is paused or archived") {
+		t.Fatalf("run in a paused project = %s", refused)
+	}
 }

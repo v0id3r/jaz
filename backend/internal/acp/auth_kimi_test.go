@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/skills"
+	"github.com/gluonfield/jaz/backend/internal/skills"
 )
 
 func TestKimiBuiltinAgentUsesManagedACP(t *testing.T) {

@@ -7,13 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
+	modelprovider "github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/runtimeenv"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
 	"github.com/pelletier/go-toml/v2"
-	modelprovider "github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/runtimeenv"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
 )
 
 const (
@@ -155,7 +153,7 @@ func resolveAgentAuthWithProviders(name string, cfg AgentConfig, root string, en
 	case AgentOpenCode:
 		return resolveOpenCodeAuth(auth, cfg, root, env, providers)
 	case AgentAntigravity:
-		return antigravityAuthStatus(auth, (auth.Mode == AuthModeAuto || auth.Mode == AuthModeExistingCLI) && antigravityCLIAuthenticated(env))
+		return resolveAntigravityAuth(auth, env)
 	case AgentMuse:
 		return resolveMuseAuth(root, env)
 	case AgentCopilot:
@@ -404,52 +402,6 @@ func antigravityAuthStatus(auth AgentAuthConfig, authenticated bool) resolvedAge
 	}
 	status.Reason = "Antigravity CLI OAuth via agy"
 	return status
-}
-
-// agy keeps its OAuth in the OS keyring. Cache successful `agy models` probes
-// briefly, and keep signed-out probes fresh for post-login verification.
-var antigravityAuthCache = struct {
-	sync.Mutex
-	authedUntil map[string]time.Time
-	generation  uint64
-}{authedUntil: map[string]time.Time{}}
-
-const antigravityAuthTTL = 30 * time.Second
-
-func antigravityCLIAuthenticated(env map[string]string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd, err := antigravityModelsCommand(ctx, env)
-	if err != nil {
-		return false
-	}
-	key := cmd.Path + "\x00" + env["HOME"]
-	antigravityAuthCache.Lock()
-	fresh := time.Now().Before(antigravityAuthCache.authedUntil[key])
-	generation := antigravityAuthCache.generation
-	antigravityAuthCache.Unlock()
-	if fresh {
-		return true
-	}
-	if cmd.Run() != nil {
-		return false
-	}
-	antigravityAuthCache.Lock()
-	defer antigravityAuthCache.Unlock()
-	if generation != antigravityAuthCache.generation {
-		return false
-	}
-	antigravityAuthCache.authedUntil[key] = time.Now().Add(antigravityAuthTTL)
-	return true
-}
-
-// invalidateAntigravityAuthCache drops cached results so a disconnect is
-// reflected on the next probe instead of lingering until the TTL expires.
-func invalidateAntigravityAuthCache() {
-	antigravityAuthCache.Lock()
-	antigravityAuthCache.generation++
-	clear(antigravityAuthCache.authedUntil)
-	antigravityAuthCache.Unlock()
 }
 
 func openCodeProviderID(model string) string {

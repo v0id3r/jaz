@@ -6,9 +6,9 @@ import (
 	"time"
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 // Cancel asks the agent to stop the current turn and tears down an agent that
@@ -39,7 +39,11 @@ func (m *Manager) cancel(ctx context.Context, ref, origin string, replacing <-ch
 	if replacing == nil && m.clearGoalOnCancel(job) {
 		m.publishGoalClear(job)
 	}
-	running, done := job.requestTurnCancel(StopReasonCancelled, replacing)
+	reason := StopReasonCancelled
+	if origin == "park" {
+		reason = StopReasonParked
+	}
+	running, done := job.requestTurnCancel(reason, replacing)
 	if replacing != nil && !running {
 		return job.Snapshot(), nil
 	}
@@ -75,12 +79,22 @@ func (m *Manager) cancel(ctx context.Context, ref, origin string, replacing <-ch
 		stillRunning := job.State == StateRunning || job.State == StateStarting
 		job.mu.RUnlock()
 		if stillRunning {
-			job.setState(StateCancelled, StopReasonCancelled, "")
+			if requested, ok := job.cancelReason(); ok {
+				reason = requested
+			}
+			job.setState(stoppedTurnState(reason), reason, "")
 			m.publishACPStatus(job.eventView())
 		}
 	case <-ctx.Done():
 	}
 	return job.Snapshot(), nil
+}
+
+func stoppedTurnState(reason string) string {
+	if reason == StopReasonParked {
+		return StateIdle
+	}
+	return StateCancelled
 }
 
 func (m *Manager) clearGoalOnCancel(job *jobState) bool {

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
+
+// Bump when an importer change requires rebuilding catalogs at the same Git SHA.
+const sourceImporterVersion = 2
+
+// Older backends can replace a cache without updating its import key.
+func catalogImportKey(source storage.PluginSourceRecord) string {
+	digest := sha256.New()
+	digest.Write(source.CatalogJSON)
+	for _, path := range source.Paths {
+		digest.Write([]byte{0})
+		digest.Write([]byte(path))
+	}
+	return fmt.Sprintf("%d:%s:%x", sourceImporterVersion, source.CommitSHA, digest.Sum(nil))
+}
 
 type SourceView struct {
 	ID            string             `json:"id"`
@@ -38,7 +53,7 @@ func (s *Service) ListSources(ctx context.Context) ([]SourceView, error) {
 	if s.state == nil {
 		return []SourceView{}, nil
 	}
-	records, err := s.state.ListPluginSources(ctx)
+	records, err := s.state.ListPluginSources(ctx, s.activeWorkspaceID())
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +74,7 @@ func (s *Service) AddSource(ctx context.Context, input RepositoryInput) (SourceV
 	if err != nil {
 		return SourceView{}, err
 	}
+	record.WorkspaceID = s.activeWorkspaceID()
 	if err := s.state.SavePluginSource(ctx, record); err != nil {
 		return SourceView{}, err
 	}
@@ -66,12 +82,12 @@ func (s *Service) AddSource(ctx context.Context, input RepositoryInput) (SourceV
 }
 
 // EnsureDefaultSource seeds the official Jaz plugin marketplace when it is not
-// already registered.
+// already registered in the local workspace.
 func (s *Service) EnsureDefaultSource(ctx context.Context) (bool, error) {
-	if s.store == nil || s.state == nil {
+	if s.store == nil || s.state == nil || !s.isLocalWorkspace() {
 		return false, nil
 	}
-	sources, err := s.state.ListPluginSources(ctx)
+	sources, err := s.state.ListPluginSources(ctx, s.activeWorkspaceID())
 	if err != nil {
 		return false, err
 	}
@@ -110,7 +126,7 @@ func (s *Service) RemoveSource(ctx context.Context, id string) error {
 	if id == DefaultMarketplaceSourceID() {
 		return fmt.Errorf("%w: the official Jaz marketplace cannot be removed", ErrInvalid)
 	}
-	deleted, err := s.state.DeletePluginSource(ctx, id)
+	deleted, err := s.state.DeletePluginSource(ctx, s.activeWorkspaceID(), id)
 	if err != nil {
 		return err
 	}
@@ -131,11 +147,12 @@ func (s *Service) refreshSources(ctx context.Context, skipSourceID string) error
 	if s.store == nil || s.state == nil {
 		return nil
 	}
-	sources, err := s.state.ListPluginSources(ctx)
+	ws := s.activeWorkspaceID()
+	sources, err := s.state.ListPluginSources(ctx, ws)
 	if err != nil {
 		return err
 	}
-	states, err := s.state.ListPluginStates(ctx)
+	states, err := s.state.ListPluginStates(ctx, ws)
 	if err != nil {
 		return err
 	}
@@ -190,7 +207,7 @@ func (s *Service) refreshSources(ctx context.Context, skipSourceID string) error
 			errs = append(errs, res.err)
 			continue
 		}
-		if res.sha != src.CommitSHA {
+		if res.sha != src.CommitSHA || src.CatalogImportKey != catalogImportKey(src) {
 			updated, _, inspectErr := s.store.InspectSource(ctx, RepositoryInput{
 				Repository: src.Repository,
 				Ref:        src.Ref,
@@ -205,6 +222,7 @@ func (s *Service) refreshSources(ctx context.Context, skipSourceID string) error
 		} else {
 			src.CheckedAt = time.Now().UTC()
 		}
+		src.WorkspaceID = ws
 		if err := s.state.SavePluginSource(ctx, src); err != nil {
 			errs = append(errs, err)
 		}
@@ -225,6 +243,7 @@ func (s *Service) refreshSources(ctx context.Context, skipSourceID string) error
 			continue
 		}
 		if res.sha != st.RemoteSHA {
+			st.WorkspaceID = ws
 			st.RemoteSHA = res.sha
 			if saveErr := s.state.SavePluginState(ctx, st); saveErr != nil {
 				errs = append(errs, saveErr)

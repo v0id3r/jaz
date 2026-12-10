@@ -7,13 +7,15 @@ import (
 	"time"
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessiongoal"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessiongoal"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/turnrunner"
+	sharedprompt "github.com/gluonfield/jaz/protocol/prompt"
 )
 
-var ErrSteeringUnsupported = errors.New("acp steering unsupported")
+var ErrSteeringUnsupported = fmt.Errorf("acp %w", turnrunner.ErrSteeringUnsupported)
 
 var errTurnEnded = fmt.Errorf("%w: agent turn ended before steering", ErrSteeringUnsupported)
 
@@ -35,6 +37,12 @@ type turnInProgressError struct {
 
 func (e *turnInProgressError) Error() string {
 	return "session is already running"
+}
+
+type retryTurnSession string
+
+func (retryTurnSession) Error() string {
+	return "the agent lost its ACP session while preparing the turn"
 }
 
 // sendConflict refuses a turn while another runs or ends, and while a new
@@ -76,6 +84,9 @@ type sendOptions struct {
 	owes                  []storage.Recipient
 	retries               int
 	continuationOf        time.Time
+	frozenPrompt          *storage.TurnPrompt
+	frozenSteers          []storage.TurnPrompt
+	continuing            bool
 	// claimed starts the turn a new thread was created with.
 	claimed bool
 }
@@ -124,11 +135,21 @@ func (m *Manager) Compact(ctx context.Context, req CompactRequest) (Job, error) 
 }
 
 func (m *Manager) send(ctx context.Context, req SendRequest, opts sendOptions) (Job, error) {
-	for {
+	for retriedSession := false; ; {
 		if err := ctx.Err(); err != nil {
 			return Job{}, err
 		}
 		job, err := m.sendOnce(ctx, req, opts)
+		if ref, replaced := errors.AsType[retryTurnSession](err); replaced || isMissingACPSession(err) {
+			if retriedSession {
+				return Job{}, retryTurnSession(req.Session)
+			}
+			if replaced {
+				req.Session = string(ref)
+			}
+			retriedSession = true
+			continue
+		}
 		var active *turnInProgressError
 		if !errors.As(err, &active) || !active.finishing {
 			return job, err
@@ -145,7 +166,8 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 	if err := m.store.CheckTaskAdmission(req.Session); err != nil {
 		return Job{}, err
 	}
-	if !storage.HasMessageContent(req.Message, req.Contexts, req.Attachments) {
+	hasFrozenInput := opts.frozenPrompt != nil && (opts.frozenPrompt.Input != nil || len(opts.frozenPrompt.ProviderBlocks) > 0)
+	if !hasFrozenInput && !storage.HasMessageContent(req.Message, req.Contexts, req.Attachments) {
 		return Job{}, fmt.Errorf("message is required")
 	}
 	job, err := m.job(req.Session)
@@ -177,11 +199,14 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 		}
 		defer job.release()
 	}
+	job.sendMu.Lock()
+	defer job.sendMu.Unlock()
+	if local == nil && m.sessionPeer(job) == nil {
+		return Job{}, retryTurnSession(job.ID)
+	}
 	if opts.requireCompactSupport && !m.supportsSessionCommand(job, "compact") {
 		return Job{}, fmt.Errorf("compact is not available for acp agent %q", job.ACPAgent)
 	}
-	job.sendMu.Lock()
-	defer job.sendMu.Unlock()
 	if err := job.sendConflict(opts.claimed); err != nil {
 		return Job{}, fmt.Errorf("%s: %w", job.Slug, err)
 	}
@@ -194,10 +219,17 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 			return Job{}, sessiongoal.ErrNoActiveGoal
 		}
 	}
-	if err := m.refreshMCPBeforeTurn(ctx, job); err != nil {
-		return Job{}, err
+	err = m.refreshMCPBeforeTurn(ctx, job)
+	if err == nil {
+		err = m.prepareModeForTurn(ctx, job, req.PlanRequested)
 	}
-	if err := m.prepareModeForTurn(ctx, job, req.PlanRequested); err != nil {
+	if isMissingACPSession(err) {
+		job.mu.Lock()
+		job.retired = true
+		job.mu.Unlock()
+		return Job{}, retryTurnSession(job.ID)
+	}
+	if err != nil {
 		return Job{}, err
 	}
 	release, err := m.admit()
@@ -205,20 +237,32 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 		return Job{}, err
 	}
 	defer release()
-	promptMessage, contexts := promptMessageAndContexts(req.Message, req.Contexts)
+	contexts := storage.NormalizeMessageContexts(req.Contexts)
 	job.mu.Lock()
 	job.promptWrapped = len(contexts) > 0
 	job.mu.Unlock()
-	pending := &storage.TurnPrompt{Message: promptMessage, Attachments: req.Attachments}
-	var promptDigest string
-	if m.cfg.TurnNote != nil && opts.activeOperation != ActiveOperationCompact {
-		session, err := m.store.LoadSession(job.ID)
-		if err != nil {
-			return Job{}, err
+	session, err := m.store.LoadSession(job.ID)
+	if err != nil {
+		return Job{}, err
+	}
+	pending := opts.frozenPrompt
+	if pending != nil {
+		frozen := *pending
+		pending = &frozen
+	}
+	promptDigest := session.PromptDigest
+	if session.Turn != nil && (opts.continuing || pending != nil) {
+		promptDigest = session.Turn.PromptDigest
+	}
+	if pending == nil {
+		var sections sharedprompt.Sections
+		if !opts.continuing && opts.activeOperation != ActiveOperationCompact {
+			sections, promptDigest, err = m.newTurnContext(ctx, job, session, opts.output)
+			if err != nil {
+				return Job{}, err
+			}
 		}
-		var note string
-		note, promptDigest = m.cfg.TurnNote(session)
-		promptMessage = note + promptMessage
+		pending = freezeTurnPrompt(req, contexts, sections)
 	}
 	notifyParent := req.ParentVisible && req.Completion.propagates() && !req.PlanRequested
 	// Work a parent starts while answering a bot reports back to that bot.
@@ -229,10 +273,22 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 		}
 	}
 	var prompt acpschema.PromptRequest
-	if local == nil {
-		prompt, err = m.promptRequest(job, goalPromptMessage(promptMessage, req.GoalRequested), req.Attachments)
+	var steers []acpschema.PromptRequest
+	if local != nil {
+		if pending.Input == nil || len(opts.frozenSteers) > 0 {
+			return Job{}, fmt.Errorf("cannot replay native prompt data in a local agent")
+		}
+	} else {
+		prompt, err = m.journalPrompt(job, pending)
 		if err != nil {
 			return Job{}, err
+		}
+		for i := range opts.frozenSteers {
+			request, err := m.journalPrompt(job, &opts.frozenSteers[i])
+			if err != nil {
+				return Job{}, err
+			}
+			steers = append(steers, request)
 		}
 	}
 	output := opts.output
@@ -245,16 +301,11 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 		PlanRequested:  req.PlanRequested, GoalRequested: req.GoalRequested, ActiveOperation: opts.activeOperation,
 		ParentVisible: req.ParentVisible, NotifyParent: notifyParent,
 		AllowSilence: opts.allowSilence, Output: output, ParentOutput: parentOutput,
-		PromptDigest: promptDigest, Retries: opts.retries, Prompt: pending, Owes: opts.owes,
+		PromptDigest: promptDigest, Retries: opts.retries, Prompt: pending, Owes: opts.owes, Steers: opts.frozenSteers,
 	}
 	var messages []storage.Message
 	if opts.transcript == sendTranscriptUserMessage {
-		message := storage.UserMessageRecord(req.Message, contexts, req.Attachments)
-		if req.questionAnswer != "" {
-			message.Blocks = append(message.Blocks, inputReceipt(req))
-		}
-		message.FromUser = req.FromUser
-		messages = append(messages, message)
+		messages = append(messages, userMessageRecord(req, contexts))
 	}
 	done, err := m.claimTurn(job, turn, req.Completion, opts.claimed, messages)
 	if err != nil {
@@ -262,12 +313,17 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 	}
 	m.log.Info("acp turn started", "session", job.ID, "agent", job.ACPAgent, "plan", req.PlanRequested, "goal", req.GoalRequested, "operation", opts.activeOperation)
 	m.touchAttention(parentSessionIDs(job.eventView())...)
+	m.publishSessionChanged(job.ID)
 	if err := m.publishACP(job.eventView()); err != nil {
 		go m.failPromptCall(done, job, fmt.Errorf("persist initial session events: %w", err))
 	} else if local != nil {
-		go m.runLocalPrompt(context.WithoutCancel(ctx), job, local, promptMessage, req.Attachments)
+		go m.runLocalPrompt(context.WithoutCancel(ctx), job, local, pending.Input.Text, req.Attachments)
 	} else {
-		go m.runPrompt(context.Background(), job, prompt)
+		if job.steerMethod == steerPromptQueueing {
+			m.startJournaledSteers(job, done, steers)
+			steers = nil
+		}
+		go m.runPrompt(context.Background(), job, prompt, steers...)
 	}
 	return job.Snapshot(), nil
 }
@@ -278,6 +334,9 @@ func (m *Manager) sendOnce(ctx context.Context, req SendRequest, opts sendOption
 func (m *Manager) claimTurn(job *jobState, turn storage.Turn, completion CompletionMode, claimed bool, messages []storage.Message) (chan struct{}, error) {
 	job.mu.Lock()
 	defer job.mu.Unlock()
+	if job.retired {
+		return nil, retryTurnSession(job.ID)
+	}
 	if conflict := job.sendConflictLocked(claimed); conflict != nil {
 		return nil, conflict
 	}
@@ -303,6 +362,16 @@ func (m *Manager) Steer(ctx context.Context, req SteerRequest) (Job, error) {
 	}
 	if !storage.HasMessageContent(req.Message, req.Contexts, req.Attachments) {
 		return Job{}, fmt.Errorf("message is required")
+	}
+	if req.transcript == sendTranscriptUserMessage && req.QueuedSteer == nil && len(inputReceipts(req)) > 0 {
+		session, err := m.store.LoadSession(job.ID)
+		if err != nil {
+			return Job{}, err
+		}
+		replayed, err := m.hasInputReceipt(session, req)
+		if err != nil || replayed {
+			return job.Snapshot(), err
+		}
 	}
 	job.mu.RLock()
 	method := job.steerMethod
@@ -340,20 +409,24 @@ func (m *Manager) Steer(ctx context.Context, req SteerRequest) (Job, error) {
 	if peer == nil {
 		return Job{}, fmt.Errorf("acp peer is not active")
 	}
-	prepared, contexts := promptMessageAndContexts(req.Message, req.Contexts)
-	note := ""
+	contexts := storage.NormalizeMessageContexts(req.Contexts)
+	var sections sharedprompt.Sections
 	if req.FromUser && m.cfg.SteerNote != nil {
 		session, err := m.store.LoadSession(job.ID)
 		if err != nil {
 			return Job{}, err
 		}
-		note = m.cfg.SteerNote(session)
+		sections.Add(sharedprompt.Tasks, m.cfg.SteerNote(session))
 	}
-	promptReq, err := m.promptRequest(job, goalPromptMessage(note+prepared, req.GoalRequested), req.Attachments)
+	pending := freezeTurnPrompt(req, contexts, sections)
+	promptReq, err := m.journalPrompt(job, pending)
 	if err != nil {
 		return Job{}, err
 	}
-	slot, err := m.reserveSteer(job, req, contexts, prepared)
+	slot, err := m.reserveSteer(job, req, contexts, pending)
+	if errors.Is(err, errSteerReplayed) {
+		return job.Snapshot(), nil
+	}
 	if err != nil {
 		return Job{}, err
 	}
@@ -386,9 +459,22 @@ type steerSlot struct {
 	sent  chan struct{}
 }
 
-func (m *Manager) reserveSteer(job *jobState, req SteerRequest, contexts []storage.MessageContext, prepared string) (steerSlot, error) {
+var errSteerReplayed = errors.New("steer receipt already admitted")
+
+func (m *Manager) reserveSteer(job *jobState, req SteerRequest, contexts []storage.MessageContext, pending *storage.TurnPrompt) (steerSlot, error) {
 	job.mu.Lock()
 	defer job.mu.Unlock()
+	session, err := m.store.LoadSession(job.ID)
+	if err != nil {
+		return steerSlot{}, err
+	}
+	if req.transcript == sendTranscriptUserMessage && req.QueuedSteer == nil {
+		if replayed, err := m.hasInputReceipt(session, req); err != nil {
+			return steerSlot{}, err
+		} else if replayed {
+			return steerSlot{}, errSteerReplayed
+		}
+	}
 	if job.turn == nil || job.turn.promptCalls == 0 || (job.State != StateRunning && job.State != StateStarting) {
 		return steerSlot{}, errTurnEnded
 	}
@@ -400,14 +486,11 @@ func (m *Manager) reserveSteer(job *jobState, req SteerRequest, contexts []stora
 	if job.steerMethod == steerUnsupported {
 		return steerSlot{}, ErrSteeringUnsupported
 	}
-	session, err := m.store.LoadSession(job.ID)
-	if err != nil {
-		return steerSlot{}, err
-	}
 	if session.Turn == nil {
 		return steerSlot{}, m.turnNotStored(job, session.Status)
 	}
 	update := storage.TurnUpdate{
+		QueuedSteer:   req.QueuedSteer,
 		GoalRequested: session.Turn.GoalRequested || req.GoalRequested,
 		ParentVisible: session.Turn.ParentVisible || req.ParentVisible,
 		User:          req.FromUser,
@@ -418,16 +501,13 @@ func (m *Manager) reserveSteer(job *jobState, req SteerRequest, contexts []stora
 	// then would lose it, so the turn keeps it until then. The agent's own
 	// run reports no take-in, so a steer into it is not kept.
 	if queued && !job.turn.agentRun {
-		update.Steer = &storage.TurnPrompt{Message: prepared, Attachments: req.Attachments}
+		update.Steer = pending
+	} else {
+		update.NativeSteer = pending
 	}
 	var messages []storage.Message
 	if req.transcript == sendTranscriptUserMessage {
-		message := storage.UserMessageRecord(req.Message, contexts, req.Attachments)
-		if req.questionAnswer != "" {
-			message.Blocks = append(message.Blocks, inputReceipt(req))
-		}
-		message.FromUser = req.FromUser
-		messages = append(messages, message)
+		messages = append(messages, userMessageRecord(req, contexts))
 	}
 	if err := m.store.UpdateTurn(job.ID, update, messages...); errors.Is(err, storage.ErrNoActiveTurn) {
 		return steerSlot{}, m.turnNotStored(job, session.Status)
@@ -503,4 +583,16 @@ func (m *Manager) answering(sender string) (*storage.TurnOutput, error) {
 		return nil, err
 	}
 	return session.Turn.Output.Continuation(), nil
+}
+
+func userMessageRecord(req SendRequest, contexts []storage.MessageContext) storage.Message {
+	message := storage.UserMessageRecord(req.Message, contexts, req.Attachments)
+	if req.questionAnswer != "" {
+		message.Blocks = append(message.Blocks, storage.Block{Type: storage.BlockTypeQuestionAnswer, RequestID: req.questionAnswer})
+	}
+	if req.ClientRequestID != "" {
+		message.Blocks = append(message.Blocks, storage.Block{Type: storage.BlockTypeClientRequest, RequestID: req.ClientRequestID})
+	}
+	message.FromUser = req.FromUser
+	return message
 }

@@ -5,6 +5,7 @@ const DISPLAY_NAMES: Record<string, string> = {
   jaz: 'Jaz',
   codex: 'Codex',
   claude: 'Claude',
+  gemini: 'Gemini',
   kimi: 'Kimi',
   grok: 'Grok',
   opencode: 'OpenCode',
@@ -66,7 +67,7 @@ export function agentAPIKeyCopy(
 ): { placeholder: string; description: string; connected: string } {
   return {
     placeholder: configured ? 'Already set up' : 'Paste an API key',
-    description: `jaz passes this key straight to ${target}.`,
+    description: `Jaz passes this key straight to ${target}.`,
     connected: 'Connected with an API key',
   }
 }

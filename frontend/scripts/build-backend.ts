@@ -17,7 +17,7 @@ const requireTelegramBundle =
   process.env.CI === 'true' || process.env.JAZ_REQUIRE_TELEGRAM_BUNDLE === '1'
 const telegramLDFlags = telegramBackendLDFlags(requireTelegramBundle)
 
-const ldflags = [`-s -w -X github.com/wins/jaz/backend/internal/buildinfo.version=${backendVersion}`]
+const ldflags = [`-s -w -X github.com/gluonfield/jaz/backend/internal/buildinfo.version=${backendVersion}`]
 ldflags.push(...telegramLDFlags)
 
 const args = ['build', '-o', output, '-ldflags', ldflags.join(' ')]
@@ -45,7 +45,7 @@ function telegramBackendLDFlags(requireBundle: boolean): string[] {
   }
   if (!id) return []
   return [
-    `-X github.com/wins/jaz/backend/internal/connectors/telegram.bundledClientID=${id}`,
-    `-X github.com/wins/jaz/backend/internal/connectors/telegram.bundledClientHash=${hash}`,
+    `-X github.com/gluonfield/jaz/backend/internal/connectors/telegram.bundledClientID=${id}`,
+    `-X github.com/gluonfield/jaz/backend/internal/connectors/telegram.bundledClientHash=${hash}`,
   ]
 }

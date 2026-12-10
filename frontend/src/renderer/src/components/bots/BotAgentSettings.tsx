@@ -5,12 +5,10 @@ import { ModelSelect } from '@/components/session/ModelSelect'
 import { Checkbox } from '@/components/ui/Checkbox'
 import { Popover } from '@/components/ui/Popover'
 import { Select } from '@/components/ui/Select'
-import { agentLabel } from '@/lib/agentLabel'
-import { enabledACPAgents, runtimeModelState } from '@/lib/agentRuntimes'
 import { pluginsQuery } from '@/lib/api/plugins'
-import { agentSettingsQuery } from '@/lib/api/settings'
 import type { AgentSessionState, Bot } from '@/lib/api/types'
-import { useModelReasoningState } from '@/lib/modelReasoning'
+import { useIsCloudViewer } from '@/lib/cloudSession'
+import { useAgentModelCatalog } from '@/lib/hooks/useAgentModelCatalog'
 import { pickerEffortOptions } from '@/lib/modelPicker'
 import { useUpdateBot } from './useUpdateBot'
 
@@ -18,22 +16,21 @@ import { useUpdateBot } from './useUpdateBot'
 // are the truth for the bot; before it starts, the bot's stored pick is, and
 // then the agent's default.
 export function BotAgentSettings({ bot, agentSession, working }: { bot: Bot; agentSession?: AgentSessionState; working: boolean }) {
-  const settings = useQuery(agentSettingsQuery).data
+  const isViewer = useIsCloudViewer()
   const installedPlugins = (useQuery(pluginsQuery).data ?? []).filter((plugin) => plugin.installed && plugin.enabled)
   const update = useUpdateBot(bot.id)
   const [pluginsOpen, setPluginsOpen] = useState(false)
-  const disabled = working || update.isPending
+  const disabled = working || update.isPending || isViewer
   const agent = bot.agent ?? ''
-  const live = (category: string) => agentSession?.config_options?.find((option) => option.category === category)?.current_value
-  const runtime = runtimeModelState(settings, agent)
-  const model = live('model') || bot.model || runtime.defaultModel
-  const reasoning = useModelReasoningState({
-    settings,
+  const liveModel = agentSession?.config_options?.find((option) => option.category === 'model')?.current_value
+  const liveEffort = agentSession?.config_options?.find((option) => option.category === 'thought_level')?.current_value
+  const catalog = useAgentModelCatalog({
     agent,
-    model,
-    reasoningEffort: live('thought_level') || bot.reasoning_effort || runtime.defaultEffort,
-    provider: runtime.provider,
+    model: liveModel || bot.model,
+    effort: liveEffort || bot.reasoning_effort,
   })
+  const selectValue = catalog.agent
+  const selectOptions = catalog.agentOptions
   const inheritsAll = bot.plugins === undefined
   const selectedPlugins = new Set(bot.plugins ?? [])
   const pluginsLabel = inheritsAll
@@ -55,26 +52,26 @@ export function BotAgentSettings({ bot, agentSession, working }: { bot: Bot; age
         <Select
           aria-label="Agent"
           variant="plain"
-          value={agent}
-          options={agentOptions(enabledACPAgents(settings), agent)}
-          disabled={disabled}
+          value={selectValue}
+          options={selectOptions}
+          disabled={disabled || selectOptions.length === 0}
           onChange={(next) => {
-            if (next === agent) return
-            const label = agentLabel(next)
-            if (!window.confirm(`Move ${bot.name} to ${label}? ${label} starts with a fresh memory; the chat and routines stay.`)) return
-            update.mutate({ agent: next })
+            if (next === selectValue) return
+            const picked = catalog.pickAgent(next)
+            if (!window.confirm(`Move ${bot.name} to ${picked.label}? ${picked.label} starts with a fresh memory; the chat and routines stay.`)) return
+            update.mutate(picked.botPatch)
           }}
         />
       </Row>
       <Row label="Model">
         <div className="-mr-2.5 flex min-w-0 flex-1 justify-end">
           <ModelSelect
-            key={agent}
-            value={model}
-            effort={reasoning.effectiveReasoningEffort}
-            suggestions={reasoning.modelSuggestions}
-            effortOptions={pickerEffortOptions(reasoning.reasoningOptions)}
-            loading={reasoning.modelsLoading}
+            key={selectValue}
+            value={catalog.model}
+            effort={catalog.effort}
+            suggestions={catalog.modelSuggestions}
+            effortOptions={pickerEffortOptions(catalog.effortOptions)}
+            loading={catalog.loading}
             disabled={disabled}
             placement="below"
             align="end"
@@ -149,8 +146,4 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
       {children}
     </div>
   )
-}
-
-function agentOptions(agents: string[], current: string) {
-  return (!current || agents.includes(current) ? agents : [current, ...agents]).map((agent) => ({ value: agent, label: agentLabel(agent) }))
 }

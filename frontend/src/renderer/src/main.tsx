@@ -4,68 +4,14 @@ import '@fontsource/instrument-serif/400-italic.css'
 import '@xterm/xterm/css/xterm.css'
 import './styles/globals.css'
 
-import { QueryClientProvider } from '@tanstack/react-query'
-import { createHashHistory, createRouter } from '@tanstack/react-router'
-import { type ReactNode, StrictMode } from 'react'
-import { createRoot } from 'react-dom/client'
-import type { WindowKind } from '@shared/windowKind'
-import { NotchIsland } from '@/components/notifications/NotchIsland'
-import { DesktopNotifications } from '@/components/notifications/DesktopNotifications'
-import { VoiceOverlay } from '@/components/session/VoiceOverlay'
-import { PermissionGuide } from '@/components/settings/PermissionGuide'
-import { installFileDropGuard } from './components/ui/FileDrop'
-import { TooltipLayer } from '@/components/ui/Tooltip'
-import { installKeyboardFocus } from '@/lib/dom/keyboardFocus'
-import { clientRuntime } from './lib/clientRuntime'
-import { queryClient } from './lib/query/queryClient'
-import { routeTree } from './routeTree.gen'
-import { App } from './App'
-import { telemetry } from './lib/telemetry'
 // Side-effect import: applies saved appearance prefs (effects, zoom, fonts) to
 // the document root at startup, keeping it aligned with the pre-paint script.
 import './lib/appearance'
+import { clientRuntime } from './lib/clientRuntime'
+import { publicShareToken } from './lib/publicShare'
 
-// Without this, a file dropped outside a drop zone navigates the window to
-// its file:// URL, replacing the app shell.
-installFileDropGuard()
-installKeyboardFocus()
-
-// One open event per launch from the main window — board/widget popouts are
-// secondary surfaces and would inflate the count. PostHog derives new vs.
-// returning users from the per-install distinct id.
-if (clientRuntime.windowKind === 'main') telemetry.appOpened()
-
-// These windows are barely larger than their content, so they keep the
-// browser's tooltips, which may draw outside the window.
-const floating = ['launcher', 'voice', 'permission', 'island'].includes(clientRuntime.windowKind)
-if (floating) {
-  document.documentElement.classList.add('launcher')
-  // zoom 1 keeps drag coordinates 1:1 with screen pixels for region capture.
-  document.documentElement.style.zoom = '1'
-}
-
-const router = createRouter({
-  routeTree,
-  defaultPreload: 'intent',
-  // Packaged builds serve one document, app://jaz/index.html, which the main
-  // process trusts by exact path; routes live in the hash.
-  history: window.location.protocol === 'app:' ? createHashHistory() : undefined,
-})
-
-declare module '@tanstack/react-router' {
-  interface Register {
-    router: typeof router
-  }
-}
-
-const surfaces: Partial<Record<WindowKind, ReactNode>> = { voice: <VoiceOverlay />, permission: <PermissionGuide />, island: <NotchIsland /> }
-
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      {clientRuntime.windowKind === 'main' ? <DesktopNotifications /> : null}
-      {surfaces[clientRuntime.windowKind] ?? <App router={router} />}
-      {floating ? null : <TooltipLayer />}
-    </QueryClientProvider>
-  </StrictMode>,
-)
+// A public link is a page of its own. It loads none of the workspace, so
+// opening one never connects, signs in or counts as opening the app.
+const token = clientRuntime.kind === 'web' ? publicShareToken(window.location.pathname) : null
+if (token === null) void import('./workspace')
+else void import('./share').then(({ mountPublicShare }) => mountPublicShare(token))

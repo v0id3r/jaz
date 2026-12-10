@@ -1,78 +1,132 @@
+import { LoaderCircle } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { ReactNode } from 'react'
-import { DitherArt, MORPH_SECONDS, ditherSize } from '@/components/launch/DitherArt'
+import { Button } from '@/components/ui/Button'
 import { useReducedEffectsMotion } from '@/lib/effectsMotion'
-import { type Mark, type OnboardingStep, onboardingEase, slideExit, slideRise, slideStagger } from './OnboardingParts'
+import { STEPS, STEP_TITLES, type SetupStep } from './OnboardingSteps'
 
-const HERO = { cols: 104, rows: 34, delay: 0.2 }
-const HERO_SIZE = ditherSize(HERO.cols, HERO.rows)
+// How far along the column a step's tick sits, from the window's left edge.
+const along = (index: number) => `calc(50% - var(--column) / 2 + var(--column) * ${index / (STEPS.length - 1)})`
 
-// A slide without a mark draws nothing, so the old mark's dots all burst away.
-const NO_MARK: Mark = { draw: () => {}, enter: (x, y) => ({ x, y, at: 0 }) }
-
-// The new slide starts rising in as the mark lands.
-const ARRIVAL = HERO.delay + MORPH_SECONDS - 0.2
-
-// A step change plays in three acts while the mark and footer stay put: the
-// slide's copy and controls leave bottom-up, the old mark's dots rebuild the
-// next mark through its own entrance, then the new slide rises in under it.
-// The mark floats over the stage and each slide reserves its room, so
-// outgoing and incoming slides never stack the mark's height onto the wrong
-// content.
-const content = {
-  hidden: {},
-  show: { transition: { staggerChildren: 0.07, delayChildren: ARRIVAL } },
-  out: { transition: { staggerChildren: 0.035, staggerDirection: -1 } },
-}
-
+// Setup fills the window, in the look being picked, and sits at its middle:
+// the step's room is the same height whatever it holds, so nothing moves from
+// step to step. One line crosses it: each step's title rises from behind the
+// line, which is lit from the window's edge to the step's tick. A launch
+// that is not `covered` by its passage clears setup for a loader at the
+// window's middle; one that fails brings the step back as it was left.
 export function OnboardingStage({
   step,
-  mark,
+  launching,
+  covered,
   children,
   footer,
 }: {
-  step: OnboardingStep
-  mark?: Mark
+  step: SetupStep
+  launching: boolean
+  covered: boolean
   children: ReactNode
   footer: ReactNode
 }) {
   const reduced = useReducedEffectsMotion()
-  const { draw, enter } = mark ?? NO_MARK
-
+  const position = STEPS.indexOf(step)
+  const cleared = launching && !covered
   return (
-    <motion.div
-      variants={slideStagger}
-      initial="hidden"
-      animate="show"
-      exit={slideExit}
-      className="relative flex min-h-[min(640px,calc(100vh-190px))] w-full max-w-[460px] flex-col items-center"
-    >
-      <motion.div
-        initial={false}
-        animate={{ opacity: mark ? 1 : 0 }}
-        transition={{ duration: 0.4, ease: onboardingEase, delay: mark ? 0 : ARRIVAL }}
-        className="pointer-events-none absolute inset-x-0 top-0 z-10"
-      >
-        <DitherArt draw={draw} enter={enter} cols={HERO.cols} rows={HERO.rows} delay={HERO.delay} buildKey="onboarding-hero" />
-      </motion.div>
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={step}
-          variants={reduced ? slideStagger : content}
-          initial="hidden"
-          animate="show"
-          exit="out"
-          className="flex w-full flex-col items-center"
+    <div className="app-chrome relative h-full [--column:min(520px,100%_-_40px)]">
+      {cleared ? (
+        <div
+          role="status"
+          aria-label="Launching"
+          className="absolute inset-0 grid place-items-center text-ink-2 transition-opacity delay-150 duration-300 starting:opacity-0"
         >
-          {mark && (
-            <div className="w-full" style={{ maxWidth: HERO_SIZE.width, aspectRatio: `${HERO_SIZE.width} / ${HERO_SIZE.height}` }} />
-          )}
-          {children}
-        </motion.div>
-      </AnimatePresence>
-      <motion.div variants={slideRise} className="mt-auto w-full">
-        {footer}
-      </motion.div>
-    </motion.div>
+          <LoaderCircle size={24} className="animate-spin" />
+        </div>
+      ) : null}
+      <div inert={launching} className={`flex h-full flex-col justify-center transition-opacity duration-200 ${cleared ? 'opacity-0' : ''}`}>
+        <div className="relative h-14 shrink-0">
+          <div className="relative mx-auto h-full w-(--column) overflow-hidden">
+            <motion.h1
+              key={step}
+              initial={reduced ? false : { y: '150%', opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              transition={{ duration: 0.5, ease: [0.3, 0.7, 0.2, 1] }}
+              className="absolute bottom-[13px] left-0 text-[28px] font-semibold leading-none tracking-[-0.03em] text-ink"
+            >
+              {STEP_TITLES[step]}
+            </motion.h1>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Setup"
+            aria-valuemin={1}
+            aria-valuemax={STEPS.length}
+            aria-valuenow={position + 1}
+            className="absolute inset-x-0 bottom-0 h-px bg-ink/[0.13]"
+          >
+            <span
+              className="absolute bottom-0 left-0 h-0.5 bg-primary transition-[width] duration-[550ms] ease-[cubic-bezier(0.3,0.7,0.2,1)] dark:shadow-[0_0_12px_var(--color-primary)]"
+              style={{ width: along(position) }}
+            />
+            {STEPS.map((name, index) => (
+              <span
+                key={name}
+                className={`absolute top-1/2 size-[7px] -translate-1/2 rounded-full transition-colors duration-300 ${
+                  index <= position ? 'bg-primary' : 'bg-[color-mix(in_oklab,var(--color-ink)_26%,var(--color-surface))]'
+                }`}
+                style={{ left: along(index) }}
+              />
+            ))}
+          </div>
+        </div>
+        <div className="h-[324px] shrink overflow-y-auto pt-12">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={step}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15, ease: 'easeOut' }}
+              className="mx-auto w-(--column)"
+            >
+              {children}
+            </motion.div>
+          </AnimatePresence>
+        </div>
+        <div className="mx-auto w-(--column)">{footer}</div>
+      </div>
+    </div>
+  )
+}
+
+// A step's quiet list: two columns of rows, a hairline above every row but
+// the first two.
+export const TWO_COLUMNS = 'grid grid-cols-2 items-start gap-x-9 *:border-t *:border-ink/10 [&>:nth-child(-n+2)]:border-t-0'
+
+// Back on the left from the second step on, the one primary action on the
+// right: the same two anchors on every step.
+export function OnboardingFooter({
+  nextLabel,
+  nextDisabled,
+  error,
+  onBack,
+  onNext,
+}: {
+  nextLabel: string
+  nextDisabled: boolean
+  error?: string
+  onBack?: () => void
+  onNext: () => void
+}) {
+  return (
+    <footer className="pb-5 pt-4">
+      {error ? <p role="alert" className="mb-2 text-pretty text-[12px] text-danger">{error}</p> : null}
+      <div className="flex items-center justify-between">
+        <Button variant="ghost" onClick={onBack} className={`-ml-3 ${onBack ? '' : 'invisible'}`}>
+          Back
+        </Button>
+        <Button variant="primary" disabled={nextDisabled} onClick={onNext}>
+          {nextLabel}
+        </Button>
+      </div>
+    </footer>
   )
 }

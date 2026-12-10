@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 // SwitchAgent moves an idle ACP thread to another agent with that agent's
@@ -17,11 +17,12 @@ import (
 // turn starts a new native session, which keeps no memory of the earlier
 // conversation while the Jaz transcript stays. An agent_switch event records
 // the move, so resuming knows a fresh native session is intended.
-func (m *Manager) SwitchAgent(_ context.Context, sessionID, agent string) error {
+func (m *Manager) SwitchAgent(ctx context.Context, sessionID, agent string) error {
+	return m.switchAgent(ctx, sessionID, SpawnRequest{ACPAgent: agent})
+}
+
+func (m *Manager) switchAgent(ctx context.Context, sessionID string, choice SpawnRequest) error {
 	defer m.resumeLocks.Lock(sessionID)()
-	if job, err := m.job(sessionID); err == nil && job.turnDone() != nil {
-		return errors.New("wait for the active turn before switching agent")
-	}
 	session, err := m.store.LoadSession(sessionID)
 	if err != nil {
 		return err
@@ -29,37 +30,61 @@ func (m *Manager) SwitchAgent(_ context.Context, sessionID, agent string) error 
 	if session.Runtime != storage.RuntimeACP || session.RuntimeRef == nil {
 		return fmt.Errorf("session %s is not acp-backed", sessionID)
 	}
-	req, cfg, effort, err := m.spawnConfig(SpawnRequest{
-		ACPAgent:        agent,
-		SourceType:      session.SourceType,
-		ArtifactSurface: session.RuntimeRef.ArtifactSurface,
-		MCPServerPolicy: session.RuntimeRef.MCPServerPolicy,
-	})
+	agent := CanonicalAgentName(choice.ACPAgent)
+	if agent == CanonicalAgentName(session.RuntimeRef.Agent) && choice.Model == "" {
+		return nil
+	}
+	selection, err := m.agentSelection(ctx, session, choice)
 	if err != nil {
 		return err
 	}
-	if req.ACPAgent == CanonicalAgentName(session.RuntimeRef.Agent) {
-		return nil
+	choiceStore, ok := m.store.(storage.AgentSwitchStore)
+	if !ok {
+		return errors.New("agent switching requires transactional thread storage")
+	}
+	job := m.jobByID(sessionID)
+	if job != nil && !job.retire() {
+		return errors.New("wait for the agent to become idle before switching")
+	}
+	event, err := choiceStore.SwitchSessionAgent(sessioncontext.WithWorkspaceID(ctx, session.WorkspaceID), sessionID, selection)
+	if err != nil {
+		if job != nil {
+			job.mu.Lock()
+			job.retired = false
+			job.mu.Unlock()
+		}
+		return err
 	}
 	m.teardown(sessionID)
-	session.RuntimeRef.Agent = req.ACPAgent
-	session.RuntimeRef.SessionID = ""
-	session.ModelProvider = sessionModelProvider(req.ACPAgent, cfg)
-	session.Model = strings.TrimSpace(cfg.Model)
-	session.ReasoningEffort = effort
-	if err := m.store.SaveSession(session); err != nil {
-		return err
-	}
-	events := []sessionevents.Event{{SessionID: sessionID, Type: sessionevents.TypeAgentSwitch, Content: req.ACPAgent, At: time.Now().UTC()}}
-	if err := m.store.AppendSessionEvents(sessionID, events...); err != nil {
-		return err
-	}
 	if m.Events != nil {
-		m.Events.Publish(events[0])
+		m.Events.Publish(event)
 	}
 	m.publishSessionChanged(sessionID)
-	m.log.Info("switched agent", "session", sessionID, "agent", req.ACPAgent)
+	m.log.Info("switched agent", "session", sessionID, "agent", selection.Agent)
 	return nil
+}
+
+func (m *Manager) agentSelection(ctx context.Context, session storage.Session, choice SpawnRequest) (storage.AgentSelection, error) {
+	choice.ACPAgent = CanonicalAgentName(choice.ACPAgent)
+	choice.CloudCredentialProfileID = ""
+	if session.RuntimeRef.CloudCredentialProfileID != "" {
+		choice.CloudCredentialProfileID = "acp:" + choice.ACPAgent
+	}
+	choice.SourceType = session.SourceType
+	choice.ArtifactSurface = session.RuntimeRef.ArtifactSurface
+	choice.MCPServerPolicy = session.RuntimeRef.MCPServerPolicy
+	req, cfg, effort, err := m.spawnConfig(choice)
+	if err != nil {
+		return storage.AgentSelection{}, err
+	}
+	ctx = sessioncontext.WithWorkspaceID(ctx, session.WorkspaceID)
+	if _, err := m.cloudLaunchAuth(ctx, choice.CloudCredentialProfileID, 0); err != nil {
+		return storage.AgentSelection{}, err
+	}
+	return storage.AgentSelection{
+		Agent: req.ACPAgent, CredentialProfileID: choice.CloudCredentialProfileID,
+		ModelProvider: sessionModelProvider(req.ACPAgent, cfg), Model: strings.TrimSpace(cfg.Model), ReasoningEffort: effort,
+	}, nil
 }
 
 // SetModel picks the model and reasoning effort an ACP thread runs with and
@@ -96,7 +121,7 @@ func (m *Manager) modelChoice(sessionID, model, effort string) (storage.Session,
 	if session.Runtime != storage.RuntimeACP || session.RuntimeRef == nil {
 		return storage.Session{}, AgentConfig{}, "", false, fmt.Errorf("session %s is not acp-backed", sessionID)
 	}
-	_, cfg, effort, err := m.spawnConfig(SpawnRequest{ACPAgent: session.RuntimeRef.Agent, Model: model, ReasoningEffort: effort})
+	_, cfg, effort, err := m.spawnConfig(SpawnRequest{ACPAgent: session.RuntimeRef.Agent, Model: model, ModelProvider: requestedModelProvider(session.RuntimeRef.Agent, session.ModelProvider), ReasoningEffort: effort, CloudCredentialProfileID: session.RuntimeRef.CloudCredentialProfileID})
 	job, _ := m.job(sessionID)
 	return session, cfg, effort, session.RuntimeRef.SessionID != "" || job != nil, err
 }

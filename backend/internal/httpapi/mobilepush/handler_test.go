@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/mobilepush"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/mobilepush"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestRegistrationUsesAuthenticatedDeviceAndRejectsInvalidUpdates(t *testing.T) {

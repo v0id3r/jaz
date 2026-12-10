@@ -5,17 +5,16 @@ import { clientRuntime } from '@/lib/clientRuntime'
 import { useBackendChange } from '@/lib/connection'
 import { modalDialogOpen } from '@/lib/dom/modal'
 import { useWindowEvent } from '@/lib/hooks/useWindowEvent'
-import { isHTMLPath, resolveFileLink, type FileReference } from '@shared/fileReader'
+import { resolveFileLink, type FileReference } from '@shared/fileReader'
 import { entrypointKey, fileEntrypoint, mcpEntrypointsQuery } from '@/lib/api/mcp'
-import { previewDisplayUrl } from '@/lib/api/preview'
 import { openedFile } from '@/lib/mcpAppFiles'
 import { useBrowserSessions, useSessionPreview } from '@/lib/browserSessions'
 import { SidebarVisibility } from '@/lib/sidebar'
 import type { PluginView } from '@/lib/api/types'
 import type { MCPAppThread } from '@/lib/mcpAppThread'
-import { OVERVIEW_PANEL_WIDTH, sidePanelTabs, pluginViewTab, refreshPluginTabs, type NewSidePanelTab, type PanelPresentation, type SidePanelMode, type SidePanelTab, type SidePanelTabs } from '@/lib/sidePanelTabs'
+import type { ArtifactInput } from '@/lib/artifacts'
+import { OVERVIEW_PANEL_WIDTH, artifactTab, environmentTab, publishedAppTab, sidePanelTabs, pluginViewTab, refreshPluginTabs, type NewSidePanelTab, type PanelPresentation, type PublishedAppRef, type SidePanelMode, type SidePanelTab, type SidePanelTabs } from '@/lib/sidePanelTabs'
 
-const PANEL_MAX_WIDTH = 1180
 const PANEL_MIN_THREAD_WIDTH = 360
 
 type SavedPanel = { state: SidePanelTabs; open: boolean; mode: SidePanelMode; widthOverride?: number }
@@ -31,12 +30,15 @@ export function SidePanelStateProvider({ children }: { children: ReactNode }) {
 // A thread's panel starts closed unless its owner opens it with `startOpen`,
 // then keeps its own state while the app runs. The agent's browser activity
 // opens it only while `followBrowser` is set.
-export function useSidePanelState(sessionId: string, { sideChatAvailable = false, canvasAvailable = true, startOpen = false, followBrowser = true, pluginViews }: {
+export function useSidePanelState(sessionId: string, { sideChatAvailable = false, canvasAvailable = true, startOpen = false, followBrowser = true, pluginViews, environmentId, cloudRunId }: {
   sideChatAvailable?: boolean
   canvasAvailable?: boolean
   startOpen?: boolean
   followBrowser?: boolean
   pluginViews?: PluginView[]
+  cloudRunId?: string
+  // Set for a Cloud environment's setup thread, which opens beside its editor.
+  environmentId?: string
 } = {}) {
   const panels = useContext(PanelStates)
   if (!panels) {
@@ -81,12 +83,12 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
   const availableWidth = containerWidth - PANEL_MIN_THREAD_WIDTH
   const minWidth = Math.min(400, Math.max(240, availableWidth))
   const defaultWidth = Math.max(640, Math.round(containerWidth * 0.6))
-  const maxWidth = Math.max(minWidth, Math.min(PANEL_MAX_WIDTH, availableWidth))
+  const maxWidth = Math.max(minWidth, availableWidth)
   const width = mode === 'overview' ? OVERVIEW_PANEL_WIDTH : clampWidth(widthOverride ?? defaultWidth, minWidth, maxWidth)
   const availableCSS = `calc(100% - ${PANEL_MIN_THREAD_WIDTH}px)`
   const preferredCSS = widthOverride === undefined ? 'max(640px, 60%)' : `${widthOverride}px`
   const widthStyle = mode === 'tabs'
-    ? `clamp(min(400px, max(240px, ${availableCSS})), ${preferredCSS}, max(240px, min(${PANEL_MAX_WIDTH}px, ${availableCSS})))`
+    ? `clamp(min(400px, max(240px, ${availableCSS})), ${preferredCSS}, max(240px, ${availableCSS}))`
     : `${width}px`
 
   useLayoutEffect(() => {
@@ -98,13 +100,19 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
     setMode('tabs')
     setOpen(true)
   }, [setSidebarOpen])
+  // Tabs the thread itself brings; they open the panel on a first visit only.
+  const restoreTabs = useCallback((restored: SidePanelTab[]) => {
+    dispatch({ type: 'restore', tabs: restored })
+    if (!initialPanel.current) showTabs()
+  }, [showTabs])
   useEffect(() => {
     if (!pluginViews || restoredViews.current) return
     restoredViews.current = true
-    if (!pluginViews.length) return
-    dispatch({ type: 'restore', tabs: pluginViews.map(pluginViewTab) })
-    if (!initialPanel.current) showTabs()
-  }, [pluginViews, showTabs])
+    if (pluginViews.length) restoreTabs(pluginViews.map(pluginViewTab))
+  }, [pluginViews, restoreTabs])
+  useEffect(() => {
+    if (environmentId) restoreTabs([environmentTab(environmentId)])
+  }, [environmentId, restoreTabs])
   const toggleMode = useCallback((next: SidePanelMode) => {
     if (open && mode === next) {
       setOpen(false)
@@ -123,6 +131,9 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
   }, [showTabs])
   const reorderTabs = useCallback((ids: string[]) => dispatch({ type: 'reorder', ids }), [])
   const openTab = useCallback((tab: SidePanelTab, after?: string) => {
+    if (tab.kind === 'canvas' && tab.target) {
+      tab = { ...tab, target: { ...tab.target, navigationKey: crypto.randomUUID() } }
+    }
     dispatch({ type: 'open', tab, after })
     showTabs()
   }, [showTabs])
@@ -135,11 +146,12 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
   useSessionPreview(sessionId, followBrowser ? showPreview : undefined)
 
   const addTab = useCallback((tab: NewSidePanelTab, after?: string) => {
-    openTab(typeof tab === 'object' ? { id: `app:${entrypointKey(tab)}`, kind: 'app', app: tab }
+    openTab(typeof tab === 'object' ? 'kind' in tab ? tab : { id: `app:${entrypointKey(tab)}`, kind: 'app', app: tab }
       : tab === 'preview' ? { id: browsers.openTab(sessionId), kind: tab }
         : tab === 'file' ? { id: 'file', kind: tab, file: null }
           : { id: tab, kind: tab }, after)
   }, [browsers, openTab, sessionId])
+  const openDiff = useCallback((repo: string) => openTab({ id: 'diff', kind: 'diff', repo }), [openTab])
   const duplicateTab = useCallback((id: string) => {
     openTab({ id: browsers.duplicate(sessionId, id), kind: 'preview' }, id)
   }, [browsers, openTab, sessionId])
@@ -154,16 +166,13 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
     dispatch({ type: 'close', id })
   }, [browsers])
   const showFile = useCallback((ref: FileReference) => {
-    // A connected server's file viewer opens its files in place of the default one.
-    const viewer = fileEntrypoint(entrypoints ?? [], ref.path)
+    const viewer = !cloudRunId && !ref.location ? fileEntrypoint(entrypoints ?? [], ref.path) : undefined
     if (viewer) {
       openTab({ id: `app:${entrypointKey(viewer)}:${ref.path}`, kind: 'app', app: viewer, file: openedFile(sessionId, ref.path) })
-    } else if (isHTMLPath(ref.path)) {
-      openTab({ id: browsers.openTab(sessionId, ref.path), kind: 'preview' })
     } else {
       openTab({ id: `file:${ref.path}`, kind: 'file', file: { ...ref, location: ref.location && { ...ref.location } } })
     }
-  }, [browsers, entrypoints, openTab, sessionId])
+  }, [cloudRunId, entrypoints, openTab, sessionId])
   const openSubagent = useCallback((subagent: string, title?: string) => {
     openTab({ id: `subagent:${subagent}`, kind: 'subagent', subagent, title })
   }, [openTab])
@@ -190,13 +199,11 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
       openTab(pluginViewTab(presentation.view))
     }
   }, [openTab, canvasAvailable])
+  const openArtifact = useCallback((artifact: ArtifactInput) => openTab(artifactTab(artifact)), [openTab])
+  const openPublishedApp = useCallback((app: PublishedAppRef) => openTab(publishedAppTab(app)), [openTab])
   const openPreview = useCallback((url: string) => {
-    const display = previewDisplayUrl(url) ?? url
-    if (openFile(display)) {
-      return
-    }
     openTab({ id: browsers.openTab(sessionId, url), kind: 'preview' })
-  }, [browsers, openFile, openTab, sessionId])
+  }, [browsers, openTab, sessionId])
   useEffect(() => clientRuntime.onOpenPreviewURL?.(openPreview), [openPreview])
 
   const closeBrowserTab = useCallback(() => {
@@ -254,7 +261,7 @@ export function useSidePanelState(sessionId: string, { sideChatAvailable = false
     containerRef, open, mode, tabs, activeTab,
     resize, resizing, setResizing, width, widthStyle, minWidth, maxWidth,
     resizable: mode === 'tabs',
-    toggleMode, close, selectTab, reorderTabs, addTab, duplicateTab, closeTab, registerCloseGuard, openFile, openPreview, openApp, openView, openSubagent,
+    toggleMode, close, selectTab, reorderTabs, addTab, openDiff, duplicateTab, closeTab, registerCloseGuard, openFile, openPreview, openApp, openView, openArtifact, openPublishedApp, openSubagent,
   }
 }
 

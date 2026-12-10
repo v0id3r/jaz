@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,14 +17,14 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/modelcontextprotocol/go-sdk/auth"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpschema"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/oauthbroker"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/tools"
+	integrationoauth "github.com/gluonfield/jaz/backend/pkg/integrations/oauth"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/oauthbroker"
-	"github.com/wins/jaz/backend/internal/tools"
-	integrationoauth "github.com/wins/jaz/backend/pkg/integrations/oauth"
-	"golang.org/x/oauth2"
 )
 
 const (
@@ -62,11 +63,13 @@ type Manager struct {
 
 	mu           sync.RWMutex
 	sessions     map[string]*serverSession
-	statuses     map[string]mcpconfig.ServerStatus
+	statuses     map[string]serverStatus
+	refreshWake  chan struct{}
 	refreshGate  chan struct{}
 	proxy        *mcpsdk.Server
 	proxyCatalog map[string]remoteTool
 	revision     uint64
+	sessionTTL   time.Duration
 
 	// refreshed closes when the first full refresh finishes.
 	refreshed     chan struct{}
@@ -156,14 +159,18 @@ type remoteTool struct {
 }
 
 type refreshResult struct {
-	server  mcpconfig.Server
-	session *serverSession
-	status  mcpconfig.ServerStatus
+	server mcpconfig.Server
+	connectResult
 }
 
 type connectResult struct {
 	session *serverSession
-	status  mcpconfig.ServerStatus
+	status  serverStatus
+}
+
+type serverStatus struct {
+	mcpconfig.ServerStatus
+	hint *discoveredOAuthChallenge
 }
 
 func NewManager(store mcpconfig.ServerReader, tokens tokenStore, registry *tools.Registry, logger *log.Logger, opts ...Option) *Manager {
@@ -180,25 +187,25 @@ func NewManager(store mcpconfig.ServerReader, tokens tokenStore, registry *tools
 		cancel:       cancel,
 		localServers: make(map[string]localServer),
 		sessions:     make(map[string]*serverSession),
-		statuses:     make(map[string]mcpconfig.ServerStatus),
+		statuses:     make(map[string]serverStatus),
+		refreshWake:  make(chan struct{}, 1),
 		refreshGate:  make(chan struct{}, 1),
 		authStates:   make(map[string]*authorizationPending),
 		authFlows:    make(map[string]*authorizationPending),
 		proxyCatalog: make(map[string]remoteTool),
 		refreshed:    make(chan struct{}),
+		sessionTTL:   30 * time.Minute,
 		proxy:        mcpsdk.NewServer(&mcpsdk.Implementation{Name: ProxyServerName, Version: "0.1.0"}, &mcpsdk.ServerOptions{Capabilities: &mcpsdk.ServerCapabilities{Tools: &mcpsdk.ToolCapabilities{ListChanged: true}}}),
 	}
 	for _, opt := range opts {
 		opt(m)
 	}
+	m.proxy.AddReceivingMiddleware(mcpschema.GeminiParameters(m.isLocalProxyTool))
 	return m
 }
 
-// backgroundHandler builds a non-interactive OAuth handler that serves stored
-// tokens (refreshing them when possible) but never opens a browser. Returns nil
-// when no token store is configured or the server uses a bearer token.
 func (m *Manager) backgroundHandler(server mcpconfig.Server) *oauthHandler {
-	if m.tokens == nil || server.UsesBearer() || server.Transport == mcpconfig.TransportStdio || server.Transport == mcpconfig.TransportSSE {
+	if m.tokens == nil || server.UsesManualAuthorization() || server.Transport == mcpconfig.TransportStdio || server.Transport == mcpconfig.TransportSSE {
 		return nil
 	}
 	return newOAuthHandler(server, m.tokens, http.DefaultClient, &m.oauthGuard)
@@ -209,20 +216,24 @@ func (m *Manager) ListMCPServers() ([]mcpconfig.Server, error) {
 }
 
 func (m *Manager) Refresh(ctx context.Context) {
-	m.refresh(ctx, nil)
+	m.refresh(ctx, nil, false)
 }
 
 func (m *Manager) RefreshLocal(ctx context.Context) {
 	m.refresh(ctx, func(server mcpconfig.Server) bool {
 		return m.hasLocalServer(server.ID)
-	})
+	}, false)
 }
 
 func (m *Manager) RefreshServer(ctx context.Context, id string) mcpconfig.ServerStatus {
+	return m.refreshServer(ctx, id, false)
+}
+
+func (m *Manager) refreshServer(ctx context.Context, id string, reconnect bool) mcpconfig.ServerStatus {
 	if err := m.refresh(ctx, func(server mcpconfig.Server) bool {
 		return server.ID == id
-	}); err != nil {
-		return connectErrorStatus(nil, err)
+	}, reconnect); err != nil {
+		return connectErrorStatus(err)
 	}
 	return m.Status(id)
 }
@@ -235,11 +246,11 @@ func (m *Manager) RefreshServersAsync(ids ...string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
 		defer cancel()
-		_ = m.refresh(ctx, func(server mcpconfig.Server) bool { return selected[server.ID] })
+		_ = m.refresh(ctx, func(server mcpconfig.Server) bool { return selected[server.ID] }, false)
 	}()
 }
 
-func (m *Manager) refresh(ctx context.Context, include func(mcpconfig.Server) bool) error {
+func (m *Manager) refresh(ctx context.Context, include func(mcpconfig.Server) bool, reconnect bool) error {
 	select {
 	case m.refreshGate <- struct{}{}:
 		defer func() { <-m.refreshGate }()
@@ -256,7 +267,8 @@ func (m *Manager) refresh(ctx context.Context, include func(mcpconfig.Server) bo
 	if err != nil {
 		return err
 	}
-	m.refreshServerList(ctx, servers, include)
+	m.refreshServerList(ctx, servers, include, reconnect)
+	m.wakeRecovery()
 	return nil
 }
 
@@ -292,7 +304,7 @@ func (m *Manager) servers(include func(mcpconfig.Server) bool) ([]mcpconfig.Serv
 	return servers, nil
 }
 
-func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Server, include func(mcpconfig.Server) bool) {
+func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Server, include func(mcpconfig.Server) bool, reconnect bool) {
 	m.mu.RLock()
 	old := m.sessions
 	m.mu.RUnlock()
@@ -301,7 +313,7 @@ func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Ser
 	for i, server := range servers {
 		results[i].server = server
 		if !server.Enabled {
-			results[i].status = mcpconfig.ServerStatus{Status: "disabled"}
+			results[i].status.Status = "disabled"
 			continue
 		}
 		if include != nil && !include(server) {
@@ -310,7 +322,9 @@ func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Ser
 				preserved.tools = slices.Clone(previous.tools)
 				results[i].session = &preserved
 			}
-			results[i].status = m.Status(server.ID)
+			m.mu.RLock()
+			results[i].status = m.statuses[server.ID]
+			m.mu.RUnlock()
 			continue
 		}
 		wg.Add(1)
@@ -320,34 +334,27 @@ func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Ser
 			defer cancel()
 			key, err := m.connectionKey(sessionCtx, server)
 			if err != nil {
-				results[index].status = connectErrorStatus(nil, err)
+				results[index].status.ServerStatus = connectErrorStatus(err)
 				return
 			}
-			if previous := old[server.ID]; previous != nil && previous.key == key {
-				if updated, err := previous.loadCatalog(sessionCtx, server); err == nil {
-					updated.key = key
-					results[index].session = updated
-					results[index].status = connectedStatus(updated.tools)
-					return
-				}
+			previous := old[server.ID]
+			if previous != nil && (reconnect || previous.key != key) {
+				previous = nil
 			}
-			handler := m.backgroundHandler(server)
-			result, err := m.connectForStatus(sessionCtx, server, handler)
+			result, err := m.connectForStatus(sessionCtx, server, previous)
 			if result.session != nil {
 				result.session.key = key
 			}
-			results[index].status = result.status
+			results[index].connectResult = result
 			if err != nil {
 				m.log.Warn("mcp server unavailable", "server", server.Name, "error", err)
-				return
 			}
-			results[index].session = result.session
 		}(i, server)
 	}
 	wg.Wait()
 
 	next := make(map[string]*serverSession)
-	statuses := make(map[string]mcpconfig.ServerStatus)
+	statuses := make(map[string]serverStatus)
 	var remoteTools, builtinTools []tools.Tool
 	usedNames := map[string]string{}
 	for _, result := range results {
@@ -379,7 +386,8 @@ func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Ser
 			}
 		}
 		result.session.tools = kept
-		statuses[result.server.ID] = statusWithTools(result.status, kept)
+		result.status.ServerStatus = statusWithTools(result.status.ServerStatus, kept)
+		statuses[result.server.ID] = result.status
 	}
 
 	m.mu.Lock()
@@ -390,6 +398,9 @@ func (m *Manager) refreshServerList(ctx context.Context, servers []mcpconfig.Ser
 	m.updateProxyLocked()
 	m.mu.Unlock()
 
+	if m.eventBus != nil && !maps.EqualFunc(old, next, sameAppCatalog) {
+		m.eventBus.Publish(sessionevents.Event{Type: sessionevents.TypeMCPCatalog})
+	}
 	for id, previous := range old {
 		if current := next[id]; current == nil || current.serverConnection != previous.serverConnection {
 			closeSession(previous)
@@ -419,7 +430,7 @@ func (m *Manager) Close() {
 	sessions := m.sessions
 	m.sessions = make(map[string]*serverSession)
 	m.updateProxyLocked()
-	m.statuses = make(map[string]mcpconfig.ServerStatus)
+	m.statuses = make(map[string]serverStatus)
 	m.mu.Unlock()
 	m.registry.RemoveGroup(BuiltinRegistryGroup)
 	m.registry.RemoveGroup(RegistryGroup)
@@ -442,18 +453,15 @@ func closeSession(ss *serverSession) {
 func (m *Manager) Status(id string) mcpconfig.ServerStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.statuses[id]
+	return m.serverStatusLocked(id)
 }
 
-func (m *Manager) setServerStatus(id string, status mcpconfig.ServerStatus) {
-	if strings.TrimSpace(id) == "" || status.Status == "" {
-		return
+func (m *Manager) serverStatusLocked(id string) mcpconfig.ServerStatus {
+	status := m.statuses[id].ServerStatus
+	if ss := m.sessions[id]; status.Status == "connected" && ss != nil && ss.oauth != nil && ss.oauth.authorizationChallenge() != nil {
+		status.Status, status.Error = "needs_auth", signInRequired
 	}
-	m.mu.Lock()
-	if m.ctx.Err() == nil {
-		m.statuses[id] = status
-	}
-	m.mu.Unlock()
+	return status
 }
 
 func (m *Manager) Test(ctx context.Context, server mcpconfig.Server) mcpconfig.ServerStatus {
@@ -462,36 +470,40 @@ func (m *Manager) Test(ctx context.Context, server mcpconfig.Server) mcpconfig.S
 	}
 	sessionCtx, cancel := context.WithTimeout(ctx, remoteStatusTimeout)
 	defer cancel()
-	handler := m.backgroundHandler(server)
-	result, err := m.connectForStatus(sessionCtx, server, handler)
+	result, err := m.connectForStatus(sessionCtx, server, nil)
 	if err != nil {
-		return result.status
+		return result.status.ServerStatus
 	}
 	if result.session != nil {
 		closeSession(result.session)
 	}
-	return result.status
+	return result.status.ServerStatus
 }
 
-// asOAuthHandler converts a possibly-nil *oauthHandler to the interface without
-// producing a non-nil interface wrapping a nil pointer.
-func asOAuthHandler(h *oauthHandler) auth.OAuthHandler {
-	if h == nil {
-		return nil
+func (m *Manager) connectForStatus(ctx context.Context, server mcpconfig.Server, previous *serverSession) (connectResult, error) {
+	var ss *serverSession
+	if previous != nil {
+		ss, _ = previous.loadCatalog(ctx, server)
 	}
-	return h
-}
-
-func (m *Manager) connectForStatus(ctx context.Context, server mcpconfig.Server, handler *oauthHandler) (connectResult, error) {
-	ss, err := m.connect(ctx, server, asOAuthHandler(handler))
-	if err != nil {
-		return connectResult{status: connectErrorStatus(handler, err)}, err
+	if ss == nil {
+		var err error
+		handler := m.backgroundHandler(server)
+		ss, err = m.connect(ctx, server, handler)
+		if err != nil {
+			result := connectResult{status: serverStatus{ServerStatus: connectErrorStatus(err)}}
+			if handler != nil {
+				result.status.hint = handler.discoveredChallenge()
+			}
+			return result, err
+		}
 	}
-	if status, ok := oauthGateStatus(ctx, server, handler, ss.tools); ok {
-		closeSession(ss)
-		return connectResult{status: status}, nil
+	if err := ss.checkOAuth(ctx, server); err != nil {
+		if previous == nil || ss.serverConnection != previous.serverConnection {
+			closeSession(ss)
+		}
+		return connectResult{status: serverStatus{ServerStatus: statusWithTools(connectErrorStatus(err), ss.tools)}}, nil
 	}
-	return connectResult{session: ss, status: connectedStatus(ss.tools)}, nil
+	return connectResult{session: ss, status: serverStatus{ServerStatus: connectedStatus(ss.tools)}}, nil
 }
 
 func connectedStatus(items []remoteTool) mcpconfig.ServerStatus {
@@ -527,33 +539,15 @@ func serverToolViews(items []remoteTool) []mcpconfig.ServerTool {
 	return out
 }
 
-func connectErrorStatus(handler *oauthHandler, err error) mcpconfig.ServerStatus {
-	var rejected *oauth2.RetrieveError
-	if (handler != nil && handler.needsAuthorization()) || (errors.As(err, &rejected) && rejected.ErrorCode == "invalid_grant") {
-		return mcpconfig.ServerStatus{Status: "needs_auth", Error: "Sign in required", CheckedAt: time.Now().UTC()}
+func connectErrorStatus(err error) mcpconfig.ServerStatus {
+	if errors.Is(err, errNeedsAuthorization) || isRejectedGrant(err) {
+		return mcpconfig.ServerStatus{Status: "needs_auth", Error: signInRequired, CheckedAt: time.Now().UTC()}
 	}
 	var refresh *integrationoauth.RefreshError
 	return mcpconfig.ServerStatus{Status: "error", Error: err.Error(), CheckedAt: time.Now().UTC(), Retryable: !errors.As(err, &refresh)}
 }
 
-func oauthGateStatus(ctx context.Context, server mcpconfig.Server, handler *oauthHandler, items []remoteTool) (mcpconfig.ServerStatus, bool) {
-	if server.UsesBearer() || (strings.TrimSpace(server.OAuth.ClientID) == "" && strings.TrimSpace(server.OAuth.Issuer) == "") {
-		return mcpconfig.ServerStatus{}, false
-	}
-	if handler == nil {
-		return mcpconfig.ServerStatus{Status: "error", Error: "token store is not configured", CheckedAt: time.Now().UTC()}, true
-	}
-	src, err := handler.TokenSource(ctx)
-	if err != nil {
-		return mcpconfig.ServerStatus{Status: "error", Error: err.Error(), CheckedAt: time.Now().UTC()}, true
-	}
-	if src == nil {
-		return statusWithTools(mcpconfig.ServerStatus{Status: "needs_auth", Error: "Sign in required", CheckedAt: time.Now().UTC()}, items), true
-	}
-	return mcpconfig.ServerStatus{}, false
-}
-
-func (m *Manager) connect(ctx context.Context, server mcpconfig.Server, handler auth.OAuthHandler) (*serverSession, error) {
+func (m *Manager) connect(ctx context.Context, server mcpconfig.Server, handler *oauthHandler) (*serverSession, error) {
 	if server.LocalServer != nil {
 		return m.connectLocal(ctx, server, server.LocalServer)
 	}
@@ -576,23 +570,29 @@ func (m *Manager) connect(ctx context.Context, server mcpconfig.Server, handler 
 		}
 	}
 	httpClient := &http.Client{Transport: transport}
+	if handler != nil {
+		httpClient.Timeout = handler.httpClient.Timeout
+	}
+	streamable := &mcpsdk.StreamableClientTransport{
+		Endpoint:             server.URL,
+		HTTPClient:           httpClient,
+		MaxRetries:           -1,
+		DisableStandaloneSSE: true,
+	}
+	if handler != nil {
+		streamable.OAuthHandler = handler
+	}
 	dial := func(ctx context.Context) (*mcpsdk.ClientSession, error) {
 		if server.Transport == mcpconfig.TransportSSE {
 			return client.Connect(ctx, sseTransport{mcpsdk.SSEClientTransport{Endpoint: server.URL, HTTPClient: httpClient}}, nil)
 		}
-		return client.Connect(ctx, &mcpsdk.StreamableClientTransport{
-			Endpoint:             server.URL,
-			HTTPClient:           httpClient,
-			MaxRetries:           -1,
-			DisableStandaloneSSE: true,
-			OAuthHandler:         handler,
-		}, nil)
+		return client.Connect(ctx, streamable, nil)
 	}
 	session, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	connection := &serverConnection{session: session, redial: dial}
+	connection := &serverConnection{session: session, redial: dial, oauth: handler}
 	ss, err := connection.loadCatalog(ctx, server)
 	if err != nil {
 		connection.close()

@@ -9,12 +9,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/botdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/eventdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/botdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/eventdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
 )
 
 func (s *Store) LoadSessionEvents(id string) ([]sessionevents.Event, error) {
@@ -58,6 +58,27 @@ func (s *Store) LoadLatestACPTurn(ctx context.Context, id string) ([]sessioneven
 		events = append(events, event)
 	}
 	return sessionevents.CompactTranscript(events), nil
+}
+
+// LoadArtifacts returns the newest artifacts the threads presented, up to
+// limit.
+func (s *Store) LoadArtifacts(ctx context.Context, threadIDs []string, limit int) ([]sessionevents.Event, error) {
+	if len(threadIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := eventdb.New(s.db).ListThreadsArtifacts(ctx, eventdb.ListThreadsArtifactsParams{ThreadIds: threadIDs, Limit: int64(limit)})
+	if err != nil {
+		return nil, err
+	}
+	events := make([]sessionevents.Event, 0, len(rows))
+	for _, row := range rows {
+		event, err := eventFromDBFields(row.ThreadID, row.Seq, row.ProjectionKey, row.ProjectionOp, row.Type, row.Content, row.Acp, row.Plan, row.Permission, row.CreatedAtMs)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, nil
 }
 
 // LoadLatestSessionEvent returns the thread's newest event of eventType.
@@ -182,9 +203,18 @@ func (s *Store) appendSessionEvents(ctx context.Context, id string, now time.Tim
 		return false, err
 	}
 	defer tx.Rollback()
+	pending, err := appendSessionEventsIn(ctx, tx, id, now, goalSeen, goalRaw, events, closes, change)
+	if err != nil {
+		return false, err
+	}
+	return pending, tx.Commit()
+}
+
+func appendSessionEventsIn(ctx context.Context, tx *sql.Tx, id string, now time.Time, goalSeen bool, goalRaw string, events []sessionevents.Event, closes []int64, change *storage.Commitment) (bool, error) {
 	eventq := eventdb.New(tx)
 	threadq := threaddb.New(tx)
 	var compactionPending int64
+	historyChanged := false
 	nextSeq, err := eventq.NextSessionEventSeq(ctx, id)
 	if err != nil {
 		return false, err
@@ -201,7 +231,11 @@ func (s *Store) appendSessionEvents(ctx context.Context, id string, now time.Tim
 		nextSeq++
 		if events[i].Seq == 0 {
 			events[i].Seq = streamSeq
+		} else if events[i].Seq < streamSeq {
+			// An explicit sequence can replace a row without moving the history head.
+			historyChanged = true
 		}
+		nextSeq = max(nextSeq, events[i].Seq+1)
 		events[i] = sessionevents.EnsureStatelessProjection(events[i])
 		if sessionevents.NeedsStorageCompaction(events[i]) {
 			compactionPending = 1
@@ -220,6 +254,7 @@ func (s *Store) appendSessionEvents(ctx context.Context, id string, now time.Tim
 			case loadErr != nil:
 				return false, loadErr
 			case sessionevents.CoalescesAtEnd(events[i]):
+				historyChanged = true
 				if _, err := eventq.DeleteSessionEventByCoalesceKey(ctx, eventdb.DeleteSessionEventByCoalesceKeyParams{
 					ThreadID:    events[i].SessionID,
 					CoalesceKey: coalesceKey,
@@ -256,14 +291,7 @@ func (s *Store) appendSessionEvents(ctx context.Context, id string, now time.Tim
 			return false, err
 		}
 	} else if change != nil {
-		change.CheckAt = nil
-		change.Status = storage.CommitmentWaitingForUser
-		change.QuestionSeq = events[len(events)-1].Seq
-		q := botdb.New(tx)
-		if err := q.AskCommitment(ctx, botdb.AskCommitmentParams{ID: change.ID, BotID: change.BotID, QuestionSeq: change.QuestionSeq}); err != nil {
-			return false, err
-		}
-		if err := updateCommitment(ctx, q, *change); err != nil {
+		if err := updateCommitment(ctx, tx, *change, events[len(events)-1].Seq); err != nil {
 			return false, err
 		}
 	}
@@ -281,8 +309,10 @@ func (s *Store) appendSessionEvents(ctx context.Context, id string, now time.Tim
 	}); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
+	if historyChanged {
+		if err := threadq.AdvanceTranscriptRevision(ctx, id); err != nil {
+			return false, err
+		}
 	}
 	return compactionPending != 0, nil
 }
@@ -341,36 +371,71 @@ func (s *Store) loadSessionEventsAfter(id string, afterSeq int64) ([]sessioneven
 	return events, nil
 }
 
-func insertSessionEvent(ctx context.Context, q *eventdb.Queries, event sessionevents.Event, coalesceKey string) error {
+func marshalSessionEventRecord(event sessionevents.Event, coalesceKey string) (eventdb.UpsertSessionEventParams, error) {
 	rawACP, err := marshalOptionalJSON(event.ACP)
 	if err != nil {
-		return err
+		return eventdb.UpsertSessionEventParams{}, err
 	}
 	rawPermission, err := marshalOptionalJSON(event.Permission)
 	if err != nil {
-		return err
+		return eventdb.UpsertSessionEventParams{}, err
 	}
 	rawPlan, err := marshalOptionalJSON(event.Plan)
 	if err != nil {
-		return err
+		return eventdb.UpsertSessionEventParams{}, err
 	}
-	if size := sessionEventFieldSize(event.StorageContent(), rawACP, rawPlan, rawPermission); size > storage.MaxSessionEventBytes {
-		return fmt.Errorf("session event is %d bytes; limit is %d", size, storage.MaxSessionEventBytes)
+	if size := sessionEventFieldSize(sessionevents.StoredPayload(event), rawACP, rawPlan, rawPermission); size > storage.MaxSessionEventBytes {
+		return eventdb.UpsertSessionEventParams{}, fmt.Errorf("session event is %d bytes; limit is %d", size, storage.MaxSessionEventBytes)
 	}
-	return q.UpsertSessionEvent(ctx, eventdb.UpsertSessionEventParams{
+	return eventdb.UpsertSessionEventParams{
 		ThreadID:      event.SessionID,
 		Seq:           event.Seq,
 		StreamSeq:     max(event.StreamSeq, event.Seq),
 		CoalesceKey:   coalesceKey,
 		ProjectionKey: event.ProjectionKey,
-		ProjectionOp:  event.ProjectionOp,
+		ProjectionOp:  string(event.ProjectionOp),
 		Type:          event.Type,
-		Content:       event.StorageContent(),
+		Content:       sessionevents.StoredPayload(event),
 		Acp:           rawACP,
 		Plan:          rawPlan,
 		Permission:    rawPermission,
 		CreatedAtMs:   timeToMs(event.At),
+	}, nil
+}
+
+func insertSessionEvent(ctx context.Context, q *eventdb.Queries, event sessionevents.Event, coalesceKey string) error {
+	params, err := marshalSessionEventRecord(event, coalesceKey)
+	if err != nil {
+		return err
+	}
+	return q.UpsertSessionEvent(ctx, params)
+}
+
+func updateSessionEvent(ctx context.Context, q *eventdb.Queries, event sessionevents.Event, coalesceKey string) error {
+	params, err := marshalSessionEventRecord(event, coalesceKey)
+	if err != nil {
+		return err
+	}
+	updated, err := q.UpdateSessionEvent(ctx, eventdb.UpdateSessionEventParams{
+		CoalesceKey:   params.CoalesceKey,
+		ProjectionKey: params.ProjectionKey,
+		ProjectionOp:  params.ProjectionOp,
+		Type:          params.Type,
+		Content:       params.Content,
+		Acp:           params.Acp,
+		Plan:          params.Plan,
+		Permission:    params.Permission,
+		CreatedAtMs:   params.CreatedAtMs,
+		ThreadID:      params.ThreadID,
+		Seq:           params.Seq,
 	})
+	if err != nil {
+		return err
+	}
+	if updated == 0 {
+		return fmt.Errorf("compacted session event %s/%d disappeared before update", params.ThreadID, params.Seq)
+	}
+	return nil
 }
 
 func eventFromDB(row eventdb.ListSessionEventsRow) (sessionevents.Event, error) {
@@ -390,7 +455,7 @@ func eventFromDBFields(threadID string, seq int64, projectionKey, projectionOp, 
 		SessionID:     threadID,
 		Seq:           seq,
 		ProjectionKey: projectionKey,
-		ProjectionOp:  projectionOp,
+		ProjectionOp:  sessionevents.ProjectionOp(projectionOp),
 		Type:          typ,
 		Content:       content,
 		At:            msToTime(createdAtMs),
@@ -416,7 +481,7 @@ func eventFromDBFields(threadID string, seq int64, projectionKey, projectionOp, 
 		}
 		event.Permission = &permission
 	}
-	event.NormalizePayload()
+	sessionevents.NormalizeStoredPayload(&event)
 	return event, nil
 }
 

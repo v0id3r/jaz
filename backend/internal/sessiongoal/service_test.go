@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 type pausedGoalUsageStore struct {
@@ -21,6 +21,12 @@ func (s pausedGoalUsageStore) UsageEvents(since, until time.Time) ([]storage.Usa
 	close(s.loaded)
 	<-s.proceed
 	return s.Store.UsageEvents(since, until)
+}
+
+func (s pausedGoalUsageStore) UsageEventsForWorkspace(workspaceID string, since, until time.Time) ([]storage.UsageEvent, error) {
+	close(s.loaded)
+	<-s.proceed
+	return s.Store.UsageEventsForWorkspace(workspaceID, since, until)
 }
 
 func TestClearWinsOverInFlightGoalWrites(t *testing.T) {

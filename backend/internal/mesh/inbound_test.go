@@ -17,7 +17,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"golang.org/x/net/http2"
 
-	"github.com/wins/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 )
 
 // Jaz's listener keeps serving plain HTTP and serves tunnels on the same

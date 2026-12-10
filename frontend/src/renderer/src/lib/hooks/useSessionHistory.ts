@@ -1,52 +1,73 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { threadHistoryTransport } from '@/lib/api/canonicalThreads'
 import { getSessionMessagesPage } from '@/lib/api/sessions'
 import { ApiError } from '@/lib/api/client'
 import type { SessionMessages } from '@/lib/api/types'
+import { mirroredHistory, refreshCloudHistory } from '@/lib/query/cloudHistory'
 import { keys } from '@/lib/query/keys'
-import { loadCompleteHistoryBatch, mergeEarlierHistory, mergeLatestHistory } from '@/lib/sessionHistory'
+import { completeLatestHistory, historyOverlaps, loadEarlierHistoryPages, mergeEarlierHistory, mergeLatestHistory } from '@/lib/sessionHistory'
 
-function fetchCompleteHistoryBatch(
+function fetchEarlierHistoryPage(
   sessionId: string,
-  current: SessionMessages,
+  cursor: SessionMessages,
   signal: AbortSignal,
   turns = 24,
 ): Promise<SessionMessages> {
-  return loadCompleteHistoryBatch(current, (cursor) =>
-    getSessionMessagesPage(sessionId, {
-      beforeMessageSeq: cursor.before_message_seq,
-      beforeEventSeq: cursor.before_event_seq,
-      historyRevision: cursor.history_revision,
-      turns,
-    }, signal),
-  )
+  return getSessionMessagesPage(sessionId, {
+    beforeSeq: cursor.oldest_seq,
+    beforeMessageSeq: cursor.before_message_seq,
+    beforeEventSeq: cursor.before_event_seq,
+    historyRevision: cursor.history_revision,
+    turns,
+  }, signal)
 }
 
 // Earlier history the server still holds, fetched a page at a time.
 export interface HistoryPaging {
   hasEarlier: boolean
   loading: boolean
+  cursor?: number
   loadEarlier: () => Promise<boolean>
 }
 
-export function useSessionHistory(sessionId: string, onLoadError: (message: string) => void) {
+const fetchedLatest = new WeakSet<SessionMessages>()
+
+export function useSessionHistory(sessionId: string, onLoadError: (message: string) => void, cloud?: 'attached' | 'direct') {
   const queryClient = useQueryClient()
   const request = useRef<AbortController | null>(null)
   const [loadingEarlierHistory, setLoadingEarlierHistory] = useState(false)
   const query = useQuery<SessionMessages>({
     queryKey: keys.sessionMessages(sessionId),
-    retry: (failureCount, error) =>
-      (error instanceof ApiError && error.status === 409) || failureCount < 1,
-    queryFn: async ({ signal }) => {
-      const latest = await getSessionMessagesPage(sessionId, {}, signal)
-      const complete = latest.session.source_type === 'bot' ? latest : await fetchCompleteHistoryBatch(sessionId, latest, signal)
-      return mergeLatestHistory(
-        queryClient.getQueryData<SessionMessages>(keys.sessionMessages(sessionId)),
-        complete,
+    staleTime: queryClient.getDefaultOptions().queries?.staleTime === Infinity ? Infinity : 0,
+    structuralSharing: (previous, incoming) => {
+      const page = incoming as SessionMessages
+      return replaceEqualDeep(
+        previous,
+        fetchedLatest.has(page) ? mergeLatestHistory(previous as SessionMessages | undefined, page) : page,
       )
+    },
+    retry: (failureCount, error) =>
+      (!cloud && error instanceof ApiError && error.status === 409) || (failureCount < 1 && !historyAccessDenied(error)),
+    queryFn: async ({ signal }) => {
+      const key = keys.sessionMessages(sessionId)
+      const cached = queryClient.getQueryData<SessionMessages>(key)
+      const transport = threadHistoryTransport(cloud, cached?.session.backend === 'cloud')
+      const result = transport.canonical && await refreshCloudHistory(queryClient, sessionId, transport.preferMirror, signal)
+      if (result && !result.snapshot) return result.history
+      const latest = result ? result.history : await getSessionMessagesPage(sessionId, {}, signal)
+      const current = queryClient.getQueryData<SessionMessages>(key)
+      const complete = await completeLatestHistory(current, latest, (cursor) => fetchEarlierHistoryPage(sessionId, cursor, signal))
+      fetchedLatest.add(complete)
+      return complete
     },
   })
   const { refetch } = query
+  const snapshot = query.data
+
+  useEffect(() => {
+    if (snapshot && mirroredHistory.has(snapshot)) void refetch()
+  }, [snapshot, refetch])
 
   useEffect(() => {
     request.current?.abort()
@@ -67,9 +88,9 @@ export function useSessionHistory(sessionId: string, onLoadError: (message: stri
     try {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          const batch = await fetchCompleteHistoryBatch(sessionId, current, controller.signal, turns)
+          const pages = await loadEarlierHistoryPages(current, (cursor) => fetchEarlierHistoryPage(sessionId, cursor, controller.signal, turns))
           const cached = queryClient.getQueryData<SessionMessages>(keys.sessionMessages(sessionId))
-          if (cached?.history_revision !== batch.history_revision) {
+          if (!cached || cached.history_revision !== current.history_revision || !historyOverlaps(current, cached)) {
             if (cached?.has_earlier && attempt === 0) {
               current = cached
               continue
@@ -77,7 +98,7 @@ export function useSessionHistory(sessionId: string, onLoadError: (message: stri
             if (cached?.has_earlier) onLoadError('Session history changed again while loading')
             return false
           }
-          queryClient.setQueryData(keys.sessionMessages(sessionId), mergeEarlierHistory(cached, batch))
+          queryClient.setQueryData(keys.sessionMessages(sessionId), mergeEarlierHistory(cached, ...pages))
           return true
         } catch (error) {
           if (controller.signal.aborted) return false
@@ -97,8 +118,10 @@ export function useSessionHistory(sessionId: string, onLoadError: (message: stri
       }
       return false
     } finally {
-      if (request.current === controller) request.current = null
-      setLoadingEarlierHistory(false)
+      if (request.current === controller) {
+        request.current = null
+        setLoadingEarlierHistory(false)
+      }
     }
   }, [onLoadError, queryClient, refetch, sessionId])
 
@@ -109,9 +132,14 @@ export function useSessionHistory(sessionId: string, onLoadError: (message: stri
   }, [query.data])
 
   const hasEarlier = query.data?.has_earlier ?? false
+  const cursor = query.data?.oldest_seq ?? query.data?.before_event_seq ?? query.data?.before_message_seq
   const paging = useMemo<HistoryPaging>(
-    () => ({ hasEarlier, loading: loadingEarlierHistory, loadEarlier: () => loadEarlierHistory() }),
-    [hasEarlier, loadingEarlierHistory, loadEarlierHistory],
+    () => ({ hasEarlier, loading: loadingEarlierHistory, cursor, loadEarlier: () => loadEarlierHistory() }),
+    [hasEarlier, loadingEarlierHistory, cursor, loadEarlierHistory],
   )
   return { ...query, paging }
+}
+
+export function historyAccessDenied(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404].includes(error.status)
 }

@@ -27,7 +27,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 	"golang.org/x/net/http2"
 
-	"github.com/wins/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 )
 
 var td = spiffeid.RequireTrustDomainFromString("mesh.test")

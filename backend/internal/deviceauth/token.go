@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 // ClientAssertionType is the private_key_jwt assertion type (RFC 7523 §2.2).

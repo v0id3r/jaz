@@ -18,12 +18,12 @@ import (
 	"github.com/gluonfield/acp-transport/jsonrpc"
 	"github.com/gluonfield/acp-transport/stdio"
 	"github.com/gluonfield/acp-transport/streamhttp"
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/processenv"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/sandbox"
-	"github.com/wins/jaz/backend/internal/subprocess"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/processenv"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/subprocess"
 )
 
 const processStderrTailLimit = 2000
@@ -91,7 +91,7 @@ func withProcessStderr(err error, stderr *processStderrTail) error {
 	return err
 }
 
-func (m *Manager) openConn(ctx context.Context, name string, cfg AgentConfig, env map[string]string, cwd, systemPrompt string) (connection jsonrpc.MessageConn, tail *processStderrTail, err error) {
+func (m *Manager) openConn(ctx context.Context, name string, cfg AgentConfig, env map[string]string, cwd, systemPrompt string, auth *cloudLaunchAuth) (connection jsonrpc.MessageConn, tail *processStderrTail, err error) {
 	if err := validateAgentLaunch(name, cfg); err != nil {
 		return nil, nil, err
 	}
@@ -130,17 +130,24 @@ func (m *Manager) openConn(ctx context.Context, name string, cfg AgentConfig, en
 	if cfg.Command == "" {
 		return nil, nil, fmt.Errorf("acp agent %q has no command", name)
 	}
+	authCleanup, err := auth.prepare(ctx, name, m.cfg.Root, env, &cfg)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Launch files live under the Jaz root, which a sandboxed agent can mount.
 	launchRoot := runtimefiles.New(firstNonEmpty(m.cfg.Root, filepath.Join(os.TempDir(), "jaz"))).ACPLaunch
 	if err := os.MkdirAll(launchRoot, 0o700); err != nil {
+		authCleanup()
 		return nil, nil, err
 	}
 	launchDir, err := os.MkdirTemp(launchRoot, "")
 	if err != nil {
+		authCleanup()
 		return nil, nil, err
 	}
 	agentCleanup := func() {}
 	cleanup := func() {
+		authCleanup()
 		agentCleanup()
 		_ = os.RemoveAll(launchDir)
 	}
@@ -204,6 +211,9 @@ func (m *Manager) openConn(ctx context.Context, name string, cfg AgentConfig, en
 	}
 	stderr := newProcessStderrTail()
 	cmd.Stderr = io.MultiWriter(os.Stderr, stderr)
+	if auth != nil {
+		cmd.Stderr = io.Discard
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, nil, fmt.Errorf("start acp agent %q (%s): %w", name, command, err)
 	}
@@ -538,7 +548,7 @@ func normalizeEnv(env map[string]string, canonical, alias string) {
 	}
 }
 
-func autoAuthMethod(agent string, raw json.RawMessage, env map[string]string) (acpschema.AuthMethodID, []string) {
+func autoAuthMethod(agent string, raw json.RawMessage, env map[string]string, preferProfileKey bool) (acpschema.AuthMethodID, []string) {
 	var init struct {
 		AuthMethods []agentAuthMethod `json:"authMethods"`
 	}
@@ -547,7 +557,7 @@ func autoAuthMethod(agent string, raw json.RawMessage, env map[string]string) (a
 	}
 	if agent == AgentGrok {
 		for _, method := range init.AuthMethods {
-			if method.ID == "cached_token" && grokAuthAvailable(env) {
+			if method.ID == "cached_token" && !preferProfileKey && grokAuthAvailable(env) {
 				return method.ID, nil
 			}
 		}

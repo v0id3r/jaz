@@ -6,11 +6,25 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/eventdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/eventdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
 )
+
+func (s *Store) ListRunningBotChildren(ctx context.Context, workspaceID, botID string) ([]storage.ChildThreadTitle, error) {
+	rows, err := threaddb.New(s.db).ListRunningBotChildren(ctx, threaddb.ListRunningBotChildrenParams{
+		BotID: nullDBString(botID), WorkspaceID: workspaceID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	titles := make([]storage.ChildThreadTitle, 0, len(rows))
+	for _, row := range rows {
+		titles = append(titles, storage.ChildThreadTitle{ID: row.ID, Title: row.Title.String})
+	}
+	return titles, nil
+}
 
 func (s *Store) LoadSessionOverview(ctx context.Context, ref string) (storage.SessionOverview, error) {
 	ref = strings.TrimSpace(ref)
@@ -67,7 +81,7 @@ func (s *Store) LoadSessionOverview(ctx context.Context, ref string) (storage.Se
 	}
 	for _, row := range views {
 		event := sessionevents.Event{Type: sessionevents.TypeArtifact, Seq: row.Seq, Content: row.Content}
-		event.NormalizePayload()
+		sessionevents.NormalizeStoredPayload(&event)
 		if event.Artifact != nil {
 			view.PresentationEvents = append(view.PresentationEvents, event)
 		}

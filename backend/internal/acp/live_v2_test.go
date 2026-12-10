@@ -16,9 +16,9 @@ import (
 
 	"github.com/charmbracelet/log"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 // liveMCPStore is a mutable MCP server list for the live probe.
@@ -27,7 +27,7 @@ type liveMCPStore struct {
 	servers []mcpconfig.Server
 }
 
-func (s *liveMCPStore) ListMCPServers() ([]mcpconfig.Server, error) {
+func (s *liveMCPStore) ListMCPServersForSession(string) ([]mcpconfig.Server, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]mcpconfig.Server(nil), s.servers...), nil
@@ -89,7 +89,7 @@ func TestLiveV2Scenarios(t *testing.T) {
 		Root:         root,
 		Workspace:    cwd,
 		SystemPrompt: livePrompt("You are a terse test agent. Follow instructions exactly and keep replies under ten words. Your codeword is jaz-owl-77."),
-		MCPStore:     mcpStore,
+		MCPServers:   mcpStore,
 		Agents: map[string]AgentConfig{
 			agent: {
 				ProtocolV2:      v2,
@@ -271,7 +271,7 @@ func TestLiveV2Scenarios(t *testing.T) {
 		Root:         root,
 		Workspace:    cwd,
 		SystemPrompt: livePrompt("You are a terse test agent. Follow instructions exactly and keep replies under ten words. Your codeword is jaz-owl-77."),
-		MCPStore:     mcpStore,
+		MCPServers:   mcpStore,
 		Agents: map[string]AgentConfig{
 			agent: {
 				ProtocolV2:      v2,

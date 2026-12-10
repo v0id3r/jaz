@@ -66,7 +66,7 @@ func (m *Manager) RunUtilityPrompt(ctx context.Context, req UtilityPromptRequest
 	collector := &utilityPromptCollector{record: record}
 	// The collector reads a v1 turn: the prompt response ends it and agent
 	// message chunks carry its text, so the utility connection stays on v1.
-	ac, err := m.connectProtocol(callCtx, spawnReq.ACPAgent, cfg, cwd, "", "", nil, jsonrpc.HandlerFunc(collector.handleJSONRPC), false)
+	ac, err := m.connectProtocol(callCtx, spawnReq.ACPAgent, cfg, cwd, "", nil, nil, jsonrpc.HandlerFunc(collector.handleJSONRPC), false)
 	if err != nil {
 		return "", err
 	}

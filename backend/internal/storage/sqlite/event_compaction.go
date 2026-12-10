@@ -1,17 +1,20 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/eventdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/eventdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
 )
 
 const (
@@ -135,7 +138,7 @@ func (s *Store) loadSessionEventCompactionPlan(ctx context.Context) (*sessionEve
 func (s *Store) prepareSessionEventCompactionPage(ctx context.Context, plan *sessionEventCompactionPlan) error {
 	annotator := plan.annotator.Clone()
 	carried := annotator.OpenTextKey()
-	var events []sessionevents.Event
+	var stored, events []sessionevents.Event
 	var err error
 	sizeBySeq := make(map[int64]int)
 	coalesceKeyBySeq := make(map[int64]string)
@@ -171,6 +174,7 @@ func (s *Store) prepareSessionEventCompactionPage(ctx context.Context, plan *ses
 				}
 				return decodeErr
 			}
+			stored = append(stored, event)
 			events = append(events, annotator.Annotate(event))
 			sizeBySeq[event.Seq] = rowBytes
 			coalesceKeyBySeq[event.Seq] = row.CoalesceKey
@@ -185,65 +189,40 @@ func (s *Store) prepareSessionEventCompactionPage(ctx context.Context, plan *ses
 		}
 	}
 	byKey := make(map[string]int)
-	unchanged := make(map[int]bool)
-	for _, event := range events {
+	for i, event := range events {
 		if sessionevents.NeedsStorageCompaction(event) {
 			continue
 		}
-		slim := event.SlimForStorage()
-		key := sessionevents.StorageCoalesceKey(slim)
-		if key == "" {
-			if event.NeedsStorageSlimming() || event.ProjectionKey != projectionKeyBySeq[event.Seq] || event.ProjectionOp != projectionOpBySeq[event.Seq] {
-				snapshot := slim
-				bytes, sizeErr := sessionEventStorageSize(snapshot)
-				if sizeErr != nil {
-					return sizeErr
-				}
-				plan.mutations = append(plan.mutations, sessionEventMutation{
-					seq: event.Seq, key: coalesceKeyBySeq[event.Seq], snapshot: &snapshot,
-					snapshotBytes: bytes, latestSize: sizeBySeq[event.Seq],
-				})
-			}
+		slim := sessionevents.SlimForStorage(event)
+		semanticKey := sessionevents.StorageCoalesceKey(slim)
+		storedKey := coalesceKeyBySeq[event.Seq]
+		key := cmp.Or(semanticKey, storedKey)
+		index, replaces := byKey[semanticKey]
+		if !replaces && storedKey == key && reflect.DeepEqual(stored[i], slim) {
 			continue
 		}
-		if index, ok := byKey[key]; ok {
-			delete(unchanged, index)
-			mutation := &plan.mutations[index]
-			mutation.deletes = append(mutation.deletes, sessionEventDelete{seq: mutation.seq, bytes: mutation.latestSize})
-			mutation.seq = event.Seq
-			snapshot := slim
-			mutation.snapshot = &snapshot
-			mutation.snapshotBytes, err = sessionEventStorageSize(snapshot)
-			if err != nil {
-				return err
-			}
-			mutation.latestSize = sizeBySeq[event.Seq]
-			continue
-		}
-		byKey[key] = len(plan.mutations)
-		unchanged[len(plan.mutations)] = !event.NeedsStorageSlimming() && coalesceKeyBySeq[event.Seq] == key &&
-			event.ProjectionKey == projectionKeyBySeq[event.Seq] && event.ProjectionOp == projectionOpBySeq[event.Seq]
-		snapshot := slim
-		bytes, sizeErr := sessionEventStorageSize(snapshot)
+		bytes, sizeErr := sessionEventStorageSize(slim)
 		if sizeErr != nil {
 			return sizeErr
 		}
-		plan.mutations = append(plan.mutations, sessionEventMutation{
+		mutation := sessionEventMutation{
 			seq:           event.Seq,
 			key:           key,
-			snapshot:      &snapshot,
+			snapshot:      &slim,
 			snapshotBytes: bytes,
 			latestSize:    sizeBySeq[event.Seq],
-		})
-	}
-	// A coalesced event seen once and already stored in final form needs no rewrite.
-	kept := plan.mutations[:0]
-	for i, mutation := range plan.mutations {
-		if !unchanged[i] {
-			kept = append(kept, mutation)
+		}
+		if replaces {
+			previous := plan.mutations[index]
+			mutation.deletes = append(previous.deletes, sessionEventDelete{seq: previous.seq, bytes: previous.latestSize})
+			plan.mutations[index] = mutation
+		} else {
+			if semanticKey != "" {
+				byKey[semanticKey] = len(plan.mutations)
+			}
+			plan.mutations = append(plan.mutations, mutation)
 		}
 	}
-	plan.mutations = kept
 	segments := sessionevents.CompactTextSegments(events, eventCompactionTextBytes)
 	runSegments := make(map[string]int)
 	for _, segment := range segments {
@@ -256,7 +235,7 @@ func (s *Store) prepareSessionEventCompactionPage(ctx context.Context, plan *ses
 		}
 		// A row folding its whole run replaces whatever a reader holds for it.
 		whole := runSegments[segment.Event.ProjectionKey] == 1 && segment.Event.ProjectionKey != carried && (plan.pageEOF || segment.Event.ProjectionKey != open)
-		if whole && (len(segment.DeleteSeqs) > 0 || projectionOpBySeq[segment.Event.Seq] == sessionevents.ProjectionReplace) {
+		if whole && (len(segment.DeleteSeqs) > 0 || projectionOpBySeq[segment.Event.Seq] == string(sessionevents.ProjectionReplace)) {
 			segment.Event.ProjectionOp = sessionevents.ProjectionReplace
 		}
 		key := segment.Event.ProjectionKey + ":segment:" + strconv.FormatInt(segment.Event.Seq, 10)
@@ -265,15 +244,15 @@ func (s *Store) prepareSessionEventCompactionPage(ctx context.Context, plan *ses
 			deletes = append(deletes, sessionEventDelete{seq: seq, bytes: sizeBySeq[seq]})
 		}
 		storedKey := coalesceKeyBySeq[segment.Event.Seq]
-		if len(deletes) == 0 && storedKey == key && projectionKeyBySeq[segment.Event.Seq] == segment.Event.ProjectionKey && projectionOpBySeq[segment.Event.Seq] == segment.Event.ProjectionOp {
+		if len(deletes) == 0 && storedKey == key && projectionKeyBySeq[segment.Event.Seq] == segment.Event.ProjectionKey && projectionOpBySeq[segment.Event.Seq] == string(segment.Event.ProjectionOp) {
 			continue
 		}
 		mutation := sessionEventMutation{
 			seq: segment.Event.Seq, key: key, projectionKey: segment.Event.ProjectionKey,
-			projectionOp: segment.Event.ProjectionOp, latestSize: sizeBySeq[segment.Event.Seq], deletes: deletes,
+			projectionOp: string(segment.Event.ProjectionOp), latestSize: sizeBySeq[segment.Event.Seq], deletes: deletes,
 		}
 		if len(deletes) > 0 || sizeBySeq[segment.Event.Seq] <= eventCompactionTextBytes {
-			snapshot := segment.Event.SlimForStorage()
+			snapshot := sessionevents.SlimForStorage(segment.Event)
 			mutation.snapshot = &snapshot
 			mutation.snapshotBytes, err = sessionEventStorageSize(snapshot)
 			if err != nil {
@@ -311,30 +290,26 @@ func (s *Store) applySessionEventCompactionPlan(ctx context.Context, plan *sessi
 	bytes := 0
 	for next < len(plan.mutations) && operations < eventCompactionBatchOperations {
 		mutation := &plan.mutations[next]
-		previousBytes := 0
-		removePrevious := false
-		// A later row already holds this key, so this page's rows for it go.
+		writeBytes := mutation.latestSize + mutation.snapshotBytes
+		seqs := make([]int64, len(mutation.deletes))
+		for i, item := range mutation.deletes {
+			seqs[i] = item.seq
+			writeBytes += item.bytes
+		}
 		stale := false
 		if mutation.snapshot != nil && mutation.key != "" {
 			previous, previousErr := q.GetSessionEventByCoalesceKey(ctx, eventdb.GetSessionEventByCoalesceKeyParams{
 				ThreadID: plan.id, CoalesceKey: mutation.key,
 			})
 			if previousErr == nil {
-				previousBytes = sessionEventFieldSize(previous.Content, previous.Acp, previous.Plan, previous.Permission)
-				removePrevious = previous.Seq < mutation.seq
 				stale = previous.Seq > mutation.seq
+				if previous.Seq < mutation.seq && !slices.Contains(seqs, previous.Seq) {
+					seqs = append(seqs, previous.Seq)
+					writeBytes += sessionEventFieldSize(previous.Content, previous.Acp, previous.Plan, previous.Permission)
+				}
 			} else if !errors.Is(previousErr, sql.ErrNoRows) {
 				return SessionEventCompaction{ThreadID: plan.id}, true, previousErr
 			}
-		}
-		writeBytes := mutation.snapshotBytes + mutation.latestSize + previousBytes
-		if mutation.snapshot == nil {
-			writeBytes = mutation.latestSize
-		}
-		seqs := make([]int64, len(mutation.deletes))
-		for i, item := range mutation.deletes {
-			seqs[i] = item.seq
-			writeBytes += item.bytes
 		}
 		if stale {
 			seqs = append(seqs, mutation.seq)
@@ -371,14 +346,7 @@ func (s *Store) applySessionEventCompactionPlan(ctx context.Context, plan *sessi
 				Seq:           mutation.seq,
 			})
 		default:
-			if mutation.key != "" {
-				_, err = q.DeleteSessionEventByCoalesceKey(ctx, eventdb.DeleteSessionEventByCoalesceKeyParams{
-					ThreadID: plan.id, CoalesceKey: mutation.key,
-				})
-			}
-			if err == nil {
-				err = insertSessionEvent(ctx, q, *mutation.snapshot, mutation.key)
-			}
+			err = updateSessionEvent(ctx, q, *mutation.snapshot, mutation.key)
 		}
 		if err != nil {
 			return SessionEventCompaction{ThreadID: plan.id}, true, err
@@ -386,9 +354,6 @@ func (s *Store) applySessionEventCompactionPlan(ctx context.Context, plan *sessi
 		operations++
 		bytes += writeBytes
 		removed += len(seqs)
-		if removePrevious {
-			removed++
-		}
 		next++
 	}
 	complete := false
@@ -469,5 +434,5 @@ func sessionEventStorageSize(event sessionevents.Event) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return sessionEventFieldSize(event.StorageContent(), acp, plan, permission), nil
+	return sessionEventFieldSize(sessionevents.StoredPayload(event), acp, plan, permission), nil
 }

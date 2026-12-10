@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/provider"
 )
 
 const subscriptionRefreshInterval = time.Minute

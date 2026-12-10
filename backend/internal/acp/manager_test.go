@@ -18,15 +18,15 @@ import (
 
 	"github.com/charmbracelet/log"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/agent"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	agentsettings "github.com/wins/jaz/backend/internal/settings"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/agent"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	agentsettings "github.com/gluonfield/jaz/backend/internal/settings"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 type failSaveStore struct {
@@ -44,11 +44,9 @@ func (s *failSaveStore) SaveSession(session storage.Session) error {
 // staticPrompt is a fixed acp.SystemPromptSource for tests.
 type staticPrompt string
 
-func (s staticPrompt) ACPPromptForContext(_ context.Context, _, _ string) (string, error) {
+func (s staticPrompt) ACPPromptForContext(_ context.Context, _ string) (string, error) {
 	return string(s), nil
 }
-
-type cwdPrompt struct{}
 
 func warmedManagerModelCatalog(t *testing.T) *modelcatalog.Service {
 	t.Helper()
@@ -66,10 +64,6 @@ func warmedManagerModelCatalog(t *testing.T) *modelcatalog.Service {
 		t.Fatal(err)
 	}
 	return service
-}
-
-func (cwdPrompt) ACPPromptForContext(_ context.Context, cwd, _ string) (string, error) {
-	return "cwd: " + cwd, nil
 }
 
 type localRunner struct {
@@ -652,7 +646,7 @@ func TestManagerSteerIncludesMessageContext(t *testing.T) {
 	}
 }
 
-func TestManagerPassesResolvedCwdToACPPrompt(t *testing.T) {
+func TestManagerLaunchesAtResolvedCwdWithStaticACPPrompt(t *testing.T) {
 	store, err := jsonstore.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -662,14 +656,14 @@ func TestManagerPassesResolvedCwdToACPPrompt(t *testing.T) {
 	manager := acp.NewManager(store, acp.Config{
 		Root:         t.TempDir(),
 		Workspace:    workspace,
-		SystemPrompt: cwdPrompt{},
+		SystemPrompt: staticPrompt("static launch policy"),
 		Agents: map[string]acp.AgentConfig{
 			"fake": {
 				Command: os.Args[0],
 				Args:    []string{"-test.run=TestFakeACPAgentProcess"},
 				Env: map[string]string{
 					"JAZ_FAKE_ACP_AGENT":         "1",
-					"JAZ_FAKE_ACP_SYSTEM_PROMPT": "cwd: " + want,
+					"JAZ_FAKE_ACP_SYSTEM_PROMPT": "static launch policy",
 				},
 			},
 		},

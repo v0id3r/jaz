@@ -1,4 +1,4 @@
-module github.com/wins/jaz/backend
+module github.com/gluonfield/jaz/backend
 
 go 1.27.0
 
@@ -9,6 +9,7 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/evanw/esbuild v0.28.2
 	github.com/gluonfield/acp-transport v0.0.0-20261115135951-c83f4c147e2a
+	github.com/gluonfield/jaz/protocol v0.0.0
 	github.com/gluonfield/jazmem v0.0.0-20261024150224-bae5cf39ccd8
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
@@ -142,3 +143,5 @@ replace github.com/gluonfield/jazmem => github.com/v0id3r/jazmem v0.0.0-20261110
 replace modernc.org/sqlite => github.com/v0id3r/sqlite v0.0.0-20261101100032-9178724cd8ae
 
 replace github.com/gluonfield/acp-transport => github.com/v0id3r/acp-transport v0.0.0-20261210085043-9c30e85612c6
+
+replace github.com/gluonfield/jaz/protocol => ../protocol

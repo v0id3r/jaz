@@ -5,14 +5,15 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/sandbox"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acpcredentials"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/protocol/prompt"
 )
 
 const (
@@ -52,11 +53,9 @@ func AgentSupportsCompact(name string) bool {
 	}
 }
 
-// SystemPromptSource supplies the full ACP session extension injected at
-// session creation: platform context, prompt files, connections, memory, and
-// skills.
+// SystemPromptSource supplies the static ACP session extension.
 type SystemPromptSource interface {
-	ACPPromptForContext(ctx context.Context, cwd, surface string) (string, error)
+	ACPPromptForContext(ctx context.Context, surface string) (string, error)
 }
 
 type SessionPromptExtensionResolver func(storage.Session) (promptmodule.Modules, error)
@@ -70,10 +69,6 @@ type ModelCatalog interface {
 	AgentModels(agent string) []modelcatalog.Model
 }
 
-func promptWithModules(base string, modules promptmodule.Modules) string {
-	return promptmodule.New(base).Append(modules...).Text()
-}
-
 // systemPromptMeta wraps prompt in the session _meta payload understood by
 // the named agent, for agents without the standard systemPrompt capability
 // (see sessionSystemPromptSupported). Every form appends to the agent's own
@@ -81,8 +76,7 @@ func promptWithModules(base string, modules promptmodule.Modules) string {
 //   - claude-agent-acp reads _meta.systemPrompt; {"append": ...} extends the
 //     Claude Code preset, while a bare string would replace it. Claude Code
 //     records the prompt at a conversation's first request and keeps sending
-//     that record when the session is resumed; fresh sets the Agent SDK's
-//     "snapshot": false so each launch renders the prompt it is given instead.
+//     that record when the session is resumed.
 //   - grok reads _meta.rules and ignores _meta.systemPrompt.
 //   - kimi (Jaz fork) appends a _meta.systemPrompt string to its native system
 //     prompt without persisting it in conversation history.
@@ -90,14 +84,10 @@ func promptWithModules(base string, modules promptmodule.Modules) string {
 // Agents that advertise sessionCapabilities.systemPrompt (codex, claude) get
 // the standard request field instead; this map stays for the rest.
 // Unknown agents get the codex-style bare string.
-func systemPromptMeta(agent, prompt string, fresh bool) map[string]any {
+func systemPromptMeta(agent, prompt string) map[string]any {
 	switch CanonicalAgentName(agent) {
 	case AgentClaude:
-		claude := map[string]any{"append": prompt}
-		if fresh {
-			claude["snapshot"] = false
-		}
-		return map[string]any{"systemPrompt": claude}
+		return map[string]any{"systemPrompt": map[string]any{"append": prompt}}
 	case AgentGrok:
 		return map[string]any{"rules": prompt}
 	case AgentAntigravity:
@@ -108,14 +98,15 @@ func systemPromptMeta(agent, prompt string, fresh bool) map[string]any {
 }
 
 type Config struct {
-	Budget      *BudgetPolicy
-	Agents      map[string]AgentConfig
-	AgentSource AgentConfigSource
-	Adapters    AdapterResolver
-	Root        string
-	MemoryRoot  string
-	Workspace   string
-	Env         map[string]string
+	ResolveCloudProfile acpcredentials.Resolver `mapstructure:"-"`
+	Budget              *BudgetPolicy
+	Agents              map[string]AgentConfig
+	AgentSource         AgentConfigSource
+	Adapters            AdapterResolver
+	Root                string
+	MemoryRoot          string
+	Workspace           string
+	Env                 map[string]string
 	// Providers is a static snapshot used by the read-time auth/readiness probes
 	// (and tests). ProviderSource, when set, is the live merged registry the
 	// manager reads per spawn so runtime provider changes reach new agents.
@@ -124,15 +115,17 @@ type Config struct {
 	ModelCatalog     ModelCatalog
 	SystemPrompt     SystemPromptSource
 	ClaudePlugins    func() ([]plugins.NativePlugin, error)
-	MCPStore         mcpconfig.ServerReader
+	MCPServers       SessionMCPServers
 	MicrosoftCopilot *m365copilot.AuthService
 	ResumePrompt     SessionPromptExtensionResolver
-	// TurnNote is text a thread's next turn opens with for its agent alone,
+	TurnContext      func(context.Context, string, string) (prompt.Sections, error)
+	RuntimeContext   func(storage.Session, string) (prompt.Sections, error)
+	// TurnNote is context a thread's next turn opens with for its agent alone,
 	// such as a note that a file the agent loaded has changed, and a digest of
 	// what the agent holds of the thread's own prompt and notes once the turn
 	// starts, which a turn that succeeds once its agent took the prompt
 	// records as the thread's PromptDigest.
-	TurnNote func(storage.Session) (note, promptDigest string)
+	TurnNote func(storage.Session) (notes prompt.Sections, promptDigest string)
 	// SteerNote refreshes context when a user writes during a running turn.
 	SteerNote func(storage.Session) string
 	// Launcher starts agent processes; nil runs them directly on the host.
@@ -143,6 +136,7 @@ type Config struct {
 }
 
 type AgentConfig struct {
+	cloudCredentialProfileID string
 	// ProtocolV2 negotiates ACP v2 on this agent's connections; off, they
 	// stay at v1.
 	ProtocolV2              bool
@@ -331,8 +325,8 @@ func BuiltinAgents() AgentCatalog {
 	return AgentCatalog{
 		AgentCodex: codexBuiltinAgent(),
 		AgentClaude: {
-			ManagedAdapter:  "claude",
-			Model:           "opus[1m]",
+			ManagedAdapter: "claude",
+			Model:          "opus[1m]",
 			// With telemetry off, Claude Code loads its cached feature flags
 			// (idle tool-result clearing) only when this is in its process
 			// environment; settings.json env does not reach that check.

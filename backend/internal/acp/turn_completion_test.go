@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestEndTurnRequiresVisibleResult(t *testing.T) {
@@ -174,7 +174,7 @@ func TestSteerIntoTurnStorageEndedWaitsForNextTurn(t *testing.T) {
 			job.startStoredTurn(CompletionInline, turn)
 			job.turn.closeFirstPromptSent()
 
-			_, err = manager.reserveSteer(job, SteerRequest{Message: "follow-up", transcript: sendTranscriptUserMessage}, nil, "follow-up")
+			_, err = manager.reserveSteer(job, SteerRequest{Message: "follow-up", transcript: sendTranscriptUserMessage}, nil, &storage.TurnPrompt{Message: "follow-up"})
 			if !errors.Is(err, ErrSteeringUnsupported) || errors.Is(err, errTurnEnded) {
 				t.Fatalf("steer error = %v, want one that queues the message without retrying the send", err)
 			}
@@ -214,7 +214,7 @@ func TestSteerCannotJoinFailingTurn(t *testing.T) {
 		<-failed
 	})
 	<-gate.entered
-	if _, err := manager.reserveSteer(job, SteerRequest{Message: "Late correction"}, nil, "Late correction"); !errors.Is(err, errTurnEnded) {
+	if _, err := manager.reserveSteer(job, SteerRequest{Message: "Late correction"}, nil, &storage.TurnPrompt{Message: "Late correction"}); !errors.Is(err, errTurnEnded) {
 		t.Errorf("steering joined a failing turn: %v", err)
 	}
 	if conflict := job.sendConflict(false); conflict == nil || !conflict.finishing {

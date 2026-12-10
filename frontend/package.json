@@ -1,7 +1,7 @@
 {
   "name": "jaz-desktop",
   "productName": "Jaz",
-  "version": "0.0.304",
+  "version": "0.0.310",
   "private": true,
   "description": "Jaz desktop control plane",
   "author": "Augustinas Malinauskas",
@@ -67,6 +67,7 @@
     "electron-updater": "^6.8.9",
     "katex": "^0.18.11",
     "lucide-react": "^1.17.0",
+    "maplibre-gl": "^6.19.0",
     "mermaid": "^12.2.0",
     "motion": "^12.40.0",
     "occt-import-js": "^0.0.23",

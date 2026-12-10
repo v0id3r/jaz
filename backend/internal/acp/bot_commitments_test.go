@@ -6,11 +6,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 // owe opens a commitment of bot for the threads a test starts from it.
@@ -97,7 +98,8 @@ func TestABotsCommitmentLinksItsThreadAndClosesOnlyWhenTheResultReachesTheUserAc
 	if err != nil {
 		t.Fatal(err)
 	}
-	if note, _ := bots.TurnNote(store)(session); strings.Contains(note, fmt.Sprintf("#%d ", id)) {
+	inst := instructions.NewLocalFSStore(root, instructions.WithBotHomeResolver(bots.HomeResolver(store)))
+	if note, _ := bots.TurnNote(store, inst)(session); strings.Contains(note.Text(), fmt.Sprintf("#%d ", id)) {
 		t.Fatalf("a closed commitment stayed in the bot's note: %q", note)
 	}
 }

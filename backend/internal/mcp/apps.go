@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/sessionevents"
 )
 
 // AppMIMEType marks an MCP Apps UI resource (the io.modelcontextprotocol/ui
@@ -42,6 +43,10 @@ type Entrypoint struct {
 	Title      string   `json:"title"`
 	Icon       string   `json:"icon,omitempty"`
 	Extensions []string `json:"extensions,omitempty"`
+}
+
+func sameAppCatalog(a, b *serverSession) bool {
+	return reflect.DeepEqual(a.apps.entrypoints, b.apps.entrypoints)
 }
 
 // toolMeta is what a tool's _meta declares for MCP Apps: the UI resource it
@@ -202,6 +207,24 @@ func (m *Manager) CallAppTool(ctx context.Context, serverID, name string, argume
 		return nil, fmt.Errorf("%w: %s", ErrAppToolDenied, name)
 	}
 	return session.callTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: arguments, Meta: meta})
+}
+
+// CallAppBridgeTool resolves an allowlisted tool across connected MCP servers
+// for a Jaz App's window.jaz.tools.call bridge, respecting app visibility.
+func (m *Manager) CallAppBridgeTool(ctx context.Context, name string, arguments json.RawMessage) (*mcpsdk.CallToolResult, error) {
+	m.mu.RLock()
+	var target *serverSession
+	for _, session := range m.sessions {
+		if session != nil && session.apps.callable[name] {
+			target = session
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if target == nil {
+		return nil, fmt.Errorf("%w: %s", ErrAppToolDenied, name)
+	}
+	return target.callTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: arguments})
 }
 
 type sessionEventAppender interface {

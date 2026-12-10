@@ -1,7 +1,7 @@
 package terminal
 
 import (
-	"github.com/wins/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
 
 	"fmt"
 	"runtime"

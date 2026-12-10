@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/desktopbridge"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/httpapi"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/voice/live"
+	"github.com/gluonfield/jaz/backend/internal/desktopbridge"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/voice/live"
 )
 
 type relayStore interface {
@@ -166,7 +166,7 @@ func (h *RelayHandler) command(ctx context.Context, session string, call *live.D
 			return nil, errors.New("voice has already started or its offer is missing")
 		}
 		*started = true
-		options, err := h.service.PrepareClaude(command.Options.SDP, command.Options.Context, session)
+		options, err := h.service.PrepareClaude(ctx, command.Options.SDP, command.Options.Context, session)
 		if err != nil {
 			return nil, err
 		}

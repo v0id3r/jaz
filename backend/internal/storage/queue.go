@@ -8,16 +8,18 @@ import (
 )
 
 type QueuedMessage struct {
-	ID            string            `json:"id,omitempty"`
-	Text          string            `json:"text"`
-	Kind          QueuedMessageKind `json:"kind,omitempty"`
-	Action        QueuedAction      `json:"action,omitempty"`
-	Contexts      []MessageContext  `json:"contexts,omitempty"`
-	Quotes        []string          `json:"quotes,omitempty"`
-	AttachmentIDs []string          `json:"attachment_ids,omitempty"`
-	PlanRequested bool              `json:"plan_requested,omitempty"`
-	GoalRequested bool              `json:"goal_requested,omitempty"`
-	Output        *TurnOutput       `json:"output,omitempty"`
+	ClientRequestID string            `json:"client_request_id,omitempty"`
+	ID              string            `json:"id,omitempty"`
+	Text            string            `json:"text"`
+	Kind            QueuedMessageKind `json:"kind,omitempty"`
+	Action          QueuedAction      `json:"action,omitempty"`
+	Contexts        []MessageContext  `json:"contexts,omitempty"`
+	Quotes          []string          `json:"quotes,omitempty"`
+	AttachmentIDs   []string          `json:"attachment_ids,omitempty"`
+	PlanRequested   bool              `json:"plan_requested,omitempty"`
+	GoalRequested   bool              `json:"goal_requested,omitempty"`
+	CloudLocal      *CloudLocalPrompt `json:"cloud_local,omitempty"`
+	Output          *TurnOutput       `json:"output,omitempty"`
 	// From is the thread whose agent sent the message, or whose result an
 	// internal message reports.
 	From string `json:"from,omitempty"`
@@ -26,6 +28,27 @@ type QueuedMessage struct {
 	ParentOutput *TurnOutput `json:"parent_output,omitempty"`
 	// SentAt is when the user queued the message; Jaz's own have none.
 	SentAt time.Time `json:"sent_at,omitzero"`
+}
+
+type InlineImage struct {
+	MediaType string `json:"media_type,omitempty"`
+	Base64    []byte `json:"base64,omitempty"`
+}
+
+type CloudTurnUpload struct {
+	ID  string `json:"id"`
+	URI string `json:"uri,omitempty"`
+}
+
+type CloudLocalPrompt struct {
+	Images         []InlineImage     `json:"images,omitempty"`
+	Uploads        []CloudTurnUpload `json:"uploads,omitempty"`
+	ExecutorTarget string            `json:"executor_target,omitempty"`
+	DeviceID       string            `json:"device_id,omitempty"`
+}
+
+func (p *CloudLocalPrompt) HasMedia() bool {
+	return p != nil && (len(p.Images) > 0 || len(p.Uploads) > 0)
 }
 
 // SentByAgent reports a prompt an agent sent, which reports its result back
@@ -46,9 +69,10 @@ func (message QueuedMessage) Turn(at time.Time) *Turn {
 type QueuedMessageKind string
 
 const (
-	QueuedMessageKindPublic   QueuedMessageKind = ""
-	QueuedMessageKindInternal QueuedMessageKind = "internal"
-	QueuedMessageKindTaskWake QueuedMessageKind = "task_wake"
+	QueuedMessageKindPublic    QueuedMessageKind = ""
+	QueuedMessageKindInternal  QueuedMessageKind = "internal"
+	QueuedMessageKindTaskWake  QueuedMessageKind = "task_wake"
+	QueuedMessageKindSwarmWake QueuedMessageKind = "swarm_wake"
 )
 
 type QueuedAction string
@@ -128,6 +152,7 @@ func NormalizeQueuedMessage(message QueuedMessage) (QueuedMessage, bool) {
 		message.Contexts = nil
 		message.Quotes = nil
 		message.AttachmentIDs = nil
+		message.CloudLocal = nil
 		message.PlanRequested = false
 		message.GoalRequested = false
 		return message, true
@@ -139,7 +164,7 @@ func NormalizeQueuedMessage(message QueuedMessage) (QueuedMessage, bool) {
 	message.Contexts = NormalizeMessageContexts(append(SelectionContexts(message.Quotes), message.Contexts...))
 	message.Quotes = nil
 	message.AttachmentIDs = normalizeNonEmpty(message.AttachmentIDs)
-	return message, message.Text != "" || len(message.Contexts) > 0 || len(message.AttachmentIDs) > 0
+	return message, message.Text != "" || len(message.Contexts) > 0 || len(message.AttachmentIDs) > 0 || message.CloudLocal.HasMedia()
 }
 
 func NewQueuedMessage(text string, attachmentIDs []string) QueuedMessage {
@@ -150,6 +175,10 @@ func NewInternalQueuedMessage(text string) QueuedMessage {
 	return NewQueuedMessage(text, nil).AsInternal()
 }
 
+func NewTaskWake(text string) QueuedMessage {
+	return QueuedMessage{Kind: QueuedMessageKindTaskWake, Text: text}
+}
+
 func PublicQueuedMessages(messages []QueuedMessage) []QueuedMessage {
 	messages = CanonicalQueuedMessages(messages)
 	if len(messages) == 0 {
@@ -158,6 +187,10 @@ func PublicQueuedMessages(messages []QueuedMessage) []QueuedMessage {
 	out := make([]QueuedMessage, 0, len(messages))
 	for _, message := range messages {
 		if !message.IsInternal() {
+			if message.Text == "" && message.CloudLocal.HasMedia() {
+				message.Text = "Attachment"
+			}
+			message.CloudLocal = nil
 			out = append(out, message)
 		}
 	}
@@ -165,7 +198,7 @@ func PublicQueuedMessages(messages []QueuedMessage) []QueuedMessage {
 }
 
 func (message QueuedMessage) IsInternal() bool {
-	return message.Kind == QueuedMessageKindInternal || message.Kind == QueuedMessageKindTaskWake
+	return normalizeQueuedMessageKind(message.Kind) != QueuedMessageKindPublic
 }
 
 func (message QueuedMessage) IsAction() bool {
@@ -187,7 +220,7 @@ func (message QueuedMessage) AsPublic() QueuedMessage {
 
 func normalizeQueuedMessageKind(kind QueuedMessageKind) QueuedMessageKind {
 	switch kind {
-	case QueuedMessageKindInternal, QueuedMessageKindTaskWake:
+	case QueuedMessageKindInternal, QueuedMessageKindTaskWake, QueuedMessageKindSwarmWake:
 		return kind
 	default:
 		return QueuedMessageKindPublic

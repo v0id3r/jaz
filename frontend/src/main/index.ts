@@ -7,6 +7,7 @@ import {
   type Rectangle,
   type WebContents,
   app,
+  dialog,
   ipcMain,
   nativeTheme,
   screen,
@@ -23,7 +24,8 @@ import { installCredentialEncryption } from './credentialEncryption'
 import { deviceAccessToken, deviceKeyFetch, deviceProof, getDeviceIdentity, getDeviceMetadata } from './deviceIdentity'
 import { DeviceTokenError } from '@shared/deviceProof'
 import { registerDictation } from './dictation'
-import { configureAppPermissions } from './permissions'
+import { configureAppPermissions, trustedWindow, trustedWindowListener } from './permissions'
+import { createOidcCallbackGate, extractOidcCallbackArg } from './oidcProtocol'
 import { createNotifications } from './notifications'
 import { notchAccess, shareFocus } from './notchHelper'
 import { attachPreviewFindShortcuts } from './previewFind'
@@ -36,12 +38,18 @@ import { attachPreviewWebviews, configureBrowserSessions, previewHostPreferences
 import { installBrowserPasswords } from '@main/browserPasswords'
 import { installBrowserDownloads } from '@main/browserDownloads'
 import { setupLauncher, teardownLauncher } from './spotlight'
+import type { OpenRouteState } from '@shared/windowKind'
 import { attachVoiceOverlay } from './voiceOverlay'
 import { createUpdateController } from './updater'
 import { createConnectionSession } from '@main/connectionSession'
+import { readNodeCloudConfig } from '@shared/cloudConfig'
 import { installDroppedFileInspection, installFileActions } from '@main/fileActions'
 import { attachContextMenu } from '@main/contextMenu'
 import { configureLocalBackendTransport } from '@main/localBackendTransport'
+import { installDesktopApps, type DesktopAppsController } from '@main/desktopApps'
+import { SHIM_LAUNCH_ARG, appLaunchArg } from '@main/desktopAppLaunchers'
+import { createAssistant } from '@main/assistant'
+import { extractAssistantDeepLinkArg, parseAssistantDeepLink } from '@shared/assistant'
 import { LOCAL_BACKEND_URL } from '@shared/localBackend'
 import { migrateFileOriginStorage, registerAppSchemes, rendererURL, serveRenderer } from '@main/rendererScheme'
 
@@ -49,7 +57,7 @@ import { migrateFileOriginStorage, registerAppSchemes, rendererURL, serveRendere
 // the renderer mounts so a dark launch doesn't flash white behind the content.
 const DARK_BG = '#141517'
 
-const APP_NAME = 'Jaz'
+const APP_NAME = app.isPackaged ? 'Jaz' : 'Jaz Dev'
 
 app.setName(APP_NAME)
 app.setAppUserModelId('dev.wins.jaz')
@@ -64,18 +72,76 @@ if (process.platform === 'darwin') {
 installBrowserProfileImport()
 installBrowserPasswords()
 
+const rendererPath = join(__dirname, '../renderer/index.html')
+
+const singleInstanceLock = app.requestSingleInstanceLock()
+if (!singleInstanceLock) {
+  app.quit()
+}
+
+if (app.isPackaged) {
+  app.setAsDefaultProtocolClient('jaz')
+}
+
 let mainWindow: BrowserWindow | null = null
+let desktopApps: DesktopAppsController | null = null
+const oidcGate = createOidcCallbackGate()
 const updates = createUpdateController(() => mainWindow)
 const previewURLTargets = new Set<number>()
 // A session whose device key is the credential has no token for the monitor
 // to present; it gets DPoP access tokens instead.
 const notifications = createNotifications(openInMain, (input, init) =>
   connectionSession.current().session?.deviceKey ? deviceKeyFetch(String(input), init) : fetch(input, init))
+const assistant = createAssistant(
+  () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+  (showOnReady = true) => {
+    if (!mainWindow || mainWindow.isDestroyed()) createWindow(showOnReady)
+    return mainWindow!
+  },
+)
+const initialAssistantAction = extractAssistantDeepLinkArg(process.argv)
+if (initialAssistantAction) assistant.dispatch(initialAssistantAction)
+const cloudConfig = readNodeCloudConfig(process.env)
 const connectionSession = createConnectionSession({
+  rendererPath,
+  localEnabled: cloudConfig.localEnabled,
   startLocal: startLocalBackend,
   profile: () => ({ ...getDeviceIdentity(), ...getDeviceMetadata() }),
   fetchWithKey: deviceKeyFetch,
   stopConsumers: () => notifications.stop(),
+})
+
+app.on('open-url', (event, url) => {
+  event.preventDefault()
+  const assistantAction = parseAssistantDeepLink(url)
+  if (assistantAction) {
+    assistant.dispatch(assistantAction)
+    return
+  }
+  oidcGate.consume(url, mainWindow)
+})
+
+app.on('second-instance', (_event, argv) => {
+  const assistantAction = extractAssistantDeepLinkArg(argv)
+  if (assistantAction) {
+    assistant.dispatch(assistantAction)
+    return
+  }
+  const appId = appLaunchArg(argv)
+  if (appId && desktopApps) {
+    desktopApps.launch(appId)
+    return
+  }
+  const callback = extractOidcCallbackArg(argv)
+  if (callback) {
+    oidcGate.consume(callback, mainWindow)
+    return
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
 })
 
 function installApplicationMenu(): void {
@@ -177,7 +243,7 @@ app.on('web-contents-created', (_event, contents) => {
   attachWindowOpenHandler(contents, shell.openExternal, (url) => openPreviewURL(url, contents))
 })
 
-function createWindow(): void {
+function createWindow(showOnReady = true): void {
   const mac = process.platform === 'darwin'
   // Opens filling the screen the pointer is on, under the boot splash.
   const { x, y, width, height } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
@@ -202,29 +268,30 @@ function createWindow(): void {
 
   mainWindow = win
   connectionSession.attach(win, true)
+  assistant.attach(win)
   attachVoiceOverlay(win)
-  attachWindowLifecycle(win, { label: 'main', onDidFinishLoad: () => updates.sendStatusTo(win) })
+  attachWindowLifecycle(win, { label: 'main', showOnReady, onDidFinishLoad: () => updates.sendStatusTo(win) })
   attachBrowserNavigationCommands(win)
   win.on('closed', () => {
     if (mainWindow === win) mainWindow = null
   })
 
-  attachPreviewWebviews(win.webContents, join(__dirname, '../preload/index.js'))
+  attachPreviewWebviews(win.webContents)
 
   win.loadURL(rendererURL())
 }
 
 // Deep link from a board window into the main app (e.g. "Open loop").
-function openInMain(path: string): void {
+function openInMain(path: string, state?: OpenRouteState): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.show()
     mainWindow.focus()
-    mainWindow.webContents.send('jaz:open-route', path)
+    mainWindow.webContents.send('jaz:open-route', path, state)
     return
   }
   createWindow()
   mainWindow?.webContents.once('did-finish-load', () => {
-    mainWindow?.webContents.send('jaz:open-route', path)
+    mainWindow?.webContents.send('jaz:open-route', path, state)
   })
 }
 
@@ -281,40 +348,57 @@ function openBoardWindow(boardId: string): void {
   attachBrowserNavigationCommands(win)
   win.on('close', () => saveBoardBounds(boardId, win.getBounds()))
   win.on('closed', () => boardWindows.delete(boardId))
-  win.loadURL(rendererURL(`/boards/${boardId}`))
+  win.loadURL(rendererURL(`/apps/${boardId}`))
 }
 
-app.whenReady().then(async () => {
+if (singleInstanceLock) {
+  app.whenReady().then(async () => {
   serveRenderer()
   await migrateFileOriginStorage()
 
-  configureBrowserSessions(join(__dirname, '../preload/chrome.js'), join(__dirname, '../preload/passkeyFallback.js'))
+  configureBrowserSessions(
+    join(__dirname, '../preload/chrome.js'),
+    join(__dirname, '../preload/passkeyFallback.js'),
+    join(__dirname, '../preload/browserPasswordsFrame.js'),
+  )
   installBrowserDownloads()
   installDroppedFileInspection()
   installFileActions(connectionSession)
+  desktopApps = installDesktopApps({
+    preloadPath: join(__dirname, '../preload/index.js'),
+    appIcon,
+    attachWindow: (win, label) => {
+      connectionSession.attach(win)
+      attachWindowLifecycle(win, { label })
+      attachBrowserNavigationCommands(win)
+    },
+  })
   installApplicationMenu()
   registerDictation()
 
   // Renderer mirrors its theme choice here so the native chrome (macOS traffic
   // lights, native scrollbars) and any new window's paint color match.
-  ipcMain.on('jaz:set-native-theme', (_event, source) => {
+  ipcMain.on('jaz:set-native-theme', trustedWindowListener((_event, source) => {
     if (source === 'light' || source === 'dark' || source === 'system') {
       nativeTheme.themeSource = source
     }
-  })
+  }))
 
   // The traffic lights live above the thread list; the renderer hides them
   // while the list is collapsed rather than moving them around.
-  ipcMain.on('jaz:set-window-buttons-visible', (event, visible) => {
+  ipcMain.on('jaz:set-window-buttons-visible', trustedWindowListener((event, visible) => {
     const window = BrowserWindow.fromWebContents(event.sender)
     if (process.platform === 'darwin' && window && typeof visible === 'boolean') {
       window.setWindowButtonVisibility(visible)
     }
-  })
+  }))
 
   installCredentialEncryption()
   ipcMain.handle('jaz:start-local-backend', (event) => {
     const record = connectionSession.authorizeOwner(event)
+    if (!cloudConfig.localEnabled) {
+      return Promise.resolve({ ok: false, error: 'Local backend is disabled for this build' })
+    }
     const document = record.document
     return startLocalBackend().then((result) => {
       connectionSession.authorizeOwner(event, document)
@@ -337,6 +421,15 @@ app.whenReady().then(async () => {
       (error: unknown) => ({ error: error instanceof DeviceTokenError ? error.code : 'token_request_failed' }))
   })
   ipcMain.handle('jaz:get-device-metadata', () => getDeviceMetadata())
+  oidcGate.registerBegin(ipcMain, connectionSession.authorizeOwner, () => mainWindow)
+  ipcMain.handle('jaz:pick-directory', async (event) => {
+    trustedWindow(event)
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const result = win
+      ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
+      : await dialog.showOpenDialog({ properties: ['openDirectory'] })
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
   ipcMain.handle('jaz:configure-notifications', (event, config) => {
     connectionSession.authorizeOwner(event)
     const active = connectionSession.current()
@@ -355,22 +448,22 @@ app.whenReady().then(async () => {
   })
   updates.registerIpc()
 
-  ipcMain.on('jaz:open-board-window', (_event, boardId) => {
+  ipcMain.on('jaz:open-board-window', trustedWindowListener((_event, boardId) => {
     if (typeof boardId === 'string' && boardId !== '') openBoardWindow(boardId)
-  })
+  }))
 
-  ipcMain.on('jaz:open-external-url', (_event, url) => {
+  ipcMain.on('jaz:open-external-url', trustedWindowListener((_event, url) => {
     if (typeof url === 'string') openExternalURL(url)
-  })
+  }))
 
-  ipcMain.on('jaz:open-in-main', (_event, path) => {
-    if (typeof path === 'string' && path.startsWith('/')) openInMain(path)
-  })
+  ipcMain.on('jaz:open-in-main', trustedWindowListener((_event, path, state?: OpenRouteState) => {
+    if (typeof path === 'string' && path.startsWith('/')) openInMain(path, state?.startVoice === true ? { startVoice: true } : undefined)
+  }))
 
-  ipcMain.on('jaz:set-preview-url-target-active', (event, active) => {
+  ipcMain.on('jaz:set-preview-url-target-active', trustedWindowListener((event, active) => {
     if (active === true) previewURLTargets.add(event.sender.id)
     else previewURLTargets.delete(event.sender.id)
-  })
+  }))
 
   configureAppPermissions(session.defaultSession)
   configureLocalBackendTransport(session.defaultSession, LOCAL_BACKEND_URL)
@@ -386,7 +479,10 @@ app.whenReady().then(async () => {
     })
   }
   setupLauncher((window) => connectionSession.attach(window))
-  createWindow()
+  // A macOS app launcher that had to start Jaz only needs it running, not on screen.
+  createWindow(!process.argv.includes(SHIM_LAUNCH_ARG))
+  const launchedApp = appLaunchArg(process.argv)
+  if (launchedApp) desktopApps.launch(launchedApp)
   updates.start()
   app.on('activate', () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -396,14 +492,18 @@ app.whenReady().then(async () => {
     mainWindow.show()
     mainWindow.focus()
   })
-})
+  })
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
 app.on('before-quit', () => {
+  oidcGate.clear()
   notifications.stop()
+  assistant.teardown()
+  desktopApps?.teardown()
   teardownLauncher()
   stopLocalBackend('before_quit')
 })

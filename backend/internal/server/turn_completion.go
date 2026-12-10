@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func (s *Server) HandleACPTurnFinished(_ context.Context, job acp.Job) {
@@ -31,6 +31,19 @@ func (s *Server) finishTurn(job acp.Job) error {
 	session, err := s.Store.LoadSession(job.ID)
 	if err != nil {
 		return err
+	}
+	if session.SourceType == storage.SourceCloudLocalExec {
+		if val, ok := s.activeLocalTurns.Load(cloudLocalKey(session.WorkspaceID, session.SourceID)); ok {
+			active := val.(*activeCloudLocalTurn)
+			if active.runnerID == job.ID {
+				defer func(turn *storage.Turn) {
+					select {
+					case active.finished <- acp.FinishedEvent(job, turn):
+					default:
+					}
+				}(session.Turn)
+			}
+		}
 	}
 	ids := []string{job.ID}
 	if session.ParentID != "" {
@@ -86,6 +99,9 @@ func (s *Server) finishTurn(job acp.Job) error {
 		}
 		if err == nil {
 			err = s.Store.FinishSessionTurn(job.ID, status, job.Error, time.Now().UTC(), deliveries)
+			if err == nil && session.Turn.NextAgent != nil && s.ACP != nil {
+				s.ACP.RetireFinishedAgent(job.ID)
+			}
 		}
 	} else if err == nil && job.State == acp.StateIdle {
 		err = s.Store.CompleteSession(job.ID, time.Now().UTC())

@@ -11,8 +11,8 @@ import (
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	acpv2 "github.com/gluonfield/acp-transport/acp/v2"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 // applyJobUpdateV2 translates one v2 session/update into the same job

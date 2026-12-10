@@ -16,6 +16,9 @@ export class VoiceConnection {
   private ending = false
   private closed = false
   private timer?: ReturnType<typeof setTimeout>
+  private duckRamp?: ReturnType<typeof setInterval>
+  private duckRestore?: ReturnType<typeof setTimeout>
+  private ducked = false
   readonly analyser = this.context.createAnalyser()
   readonly outputAnalyser = this.context.createAnalyser()
 
@@ -109,12 +112,62 @@ export class VoiceConnection {
     this.audio.muted = muted
   }
 
+  duckPlayback(durationMs = 450) {
+    if (this.closed || this.ending || this.audio.muted) return
+    this.ducked = true
+    clearTimeout(this.duckRestore)
+    this.rampAudioVolume(0, 20)
+    this.duckRestore = setTimeout(() => this.restorePlayback(), durationMs)
+  }
+
+  restorePlayback() {
+    clearTimeout(this.duckRestore)
+    this.duckRestore = undefined
+    if (!this.ducked || this.closed || this.ending) return
+    this.ducked = false
+    this.rampAudioVolume(1, 20)
+  }
+
+  private clearDuckTimers() {
+    clearTimeout(this.duckRestore)
+    this.duckRestore = undefined
+    clearInterval(this.duckRamp)
+    this.duckRamp = undefined
+    this.ducked = false
+  }
+
+  private rampAudioVolume(target: number, durationMs: number) {
+    clearInterval(this.duckRamp)
+    this.duckRamp = undefined
+    const start = typeof this.audio.volume === 'number' && Number.isFinite(this.audio.volume) ? this.audio.volume : 1
+    if (Math.abs(start - target) < 0.01) {
+      this.audio.volume = target
+      return
+    }
+    const steps = 4
+    const intervalMs = Math.max(4, Math.round(durationMs / steps))
+    let step = 0
+    this.duckRamp = setInterval(() => {
+      step += 1
+      if (this.closed || this.ending || step >= steps) {
+        clearInterval(this.duckRamp)
+        this.duckRamp = undefined
+        if (!this.closed && !this.ending) {
+          this.audio.volume = target
+        }
+        return
+      }
+      this.audio.volume = start + (target - start) * (step / steps)
+    }, intervalMs)
+  }
+
   end() {
     if (this.closed || this.ending) return
     this.ending = true
     this.mute(true)
     this.audio.muted = true
     clearTimeout(this.timer)
+    this.clearDuckTimers()
     if (this.signaling) {
       this.signaling.end()
     } else {
@@ -127,6 +180,7 @@ export class VoiceConnection {
     if (this.closed) return
     this.closed = true
     clearTimeout(this.timer)
+    this.clearDuckTimers()
     this.abort.abort()
     this.microphone?.getTracks().forEach((track) => track.stop())
     this.audio.pause()
@@ -143,7 +197,7 @@ export class VoiceConnection {
     this.onEvent({ type: 'error', message })
   }
 
-  private gatherICE(): Promise<void> {
+  private gatherICE(fastWindowMs = 150): Promise<void> {
     if (this.peer.iceGatheringState === 'complete') return Promise.resolve()
     return new Promise((resolve, reject) => {
       const cleanup = () => {
@@ -160,10 +214,12 @@ export class VoiceConnection {
         cleanup()
         reject(new DOMException('Voice ended', 'AbortError'))
       }
+      // OpenAI and Claude answer with public ICE-lite candidates; waiting up to
+      // 10s for slow virtual/VPN/mDNS interfaces stalls connect for no gain.
       const timeout = setTimeout(() => {
         cleanup()
-        reject(new Error('Microphone connection timed out.'))
-      }, 10_000)
+        resolve()
+      }, fastWindowMs)
       this.peer.addEventListener('icegatheringstatechange', changed)
       this.abort.signal.addEventListener('abort', aborted, { once: true })
       changed()

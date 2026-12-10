@@ -15,16 +15,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/browsercontrol"
+	browserapi "github.com/gluonfield/jaz/backend/internal/httpapi/browser"
+	previewapi "github.com/gluonfield/jaz/backend/internal/httpapi/preview"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	serverapi "github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/settings"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/browsercontrol"
-	browserapi "github.com/wins/jaz/backend/internal/httpapi/browser"
-	previewapi "github.com/wins/jaz/backend/internal/httpapi/preview"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	serverapi "github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/settings"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
 )
 
 func TestDesktopElectron(t *testing.T) {
@@ -66,7 +66,13 @@ func TestDesktopElectron(t *testing.T) {
 	if _, err := store.CreateSession(storage.CreateSession{Slug: "tabs", RuntimeRef: &storage.RuntimeRef{Type: storage.RuntimeACP, Cwd: os.Getenv("JAZ_BROWSER_SMOKE_DIR")}}); err != nil {
 		t.Fatal(err)
 	}
-	mux.Handle("GET /v1/sessions/{session}/file", (&serverapi.Server{Store: store}).Handler())
+	var fileKey string
+	if os.Getenv("JAZ_BROWSER_SMOKE_SUITE") == "images" {
+		fileKey = "image-smoke-key"
+	}
+	files := (&serverapi.Server{Store: store, AuthKey: fileKey}).Handler()
+	mux.Handle("GET /v1/sessions/{session}/file", files)
+	mux.Handle("POST /v1/sessions/{session}/file/grant", files)
 	mux.HandleFunc("GET /v1/sessions/{session}", func(w http.ResponseWriter, r *http.Request) {
 		session, err := store.LoadSession(r.PathValue("session"))
 		if err != nil {
@@ -129,15 +135,20 @@ func TestDesktopElectron(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"url": request.URL})
 	})
-	mux.Handle("GET /v1/sessions/{session}/browser", (&serverapi.Server{
+	browserTransport := (&serverapi.Server{
 		Store: store, AuthKey: "browser-smoke-credential",
-		Routes: serverapi.Routes{{Pattern: "GET /v1/sessions/{session}/browser", Handler: handler}},
-	}).Handler())
+		Routes: serverapi.Routes{
+			{Pattern: "GET /v1/sessions/{session}/browser", Handler: handler},
+			{Pattern: "GET /v1/browser/desktop", Handler: handler},
+		},
+	}).Handler()
+	for _, pattern := range []string{
+		"GET /health", "GET /.well-known/jaz-server", "GET /v1/auth/check",
+		"GET /v1/sessions/{session}/browser", "GET /v1/browser/desktop",
+	} {
+		mux.Handle(pattern, browserTransport)
+	}
 	mux.Handle("POST /v1/sessions/{session}/browser", handler)
-	mux.Handle("GET /v1/browser/desktop", (&serverapi.Server{
-		Store: store, AuthKey: "browser-smoke-credential",
-		Routes: serverapi.Routes{{Pattern: "GET /v1/browser/desktop", Handler: handler}},
-	}).Handler())
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil))
 	var client *mcp.ClientSession
 	mux.HandleFunc("/exercise", func(w http.ResponseWriter, r *http.Request) {

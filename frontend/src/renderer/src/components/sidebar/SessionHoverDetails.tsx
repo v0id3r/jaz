@@ -1,13 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
-import { Folder } from 'lucide-react'
-import { projectsQuery } from '@/lib/api/sessions'
+import { Cloud, Folder } from 'lucide-react'
+import { projectsQuery } from '@/lib/api/projects'
 import type { Session } from '@/lib/api/types'
 import { fullTime, relativeTime } from '@/lib/format/time'
 
 export function SessionHoverDetails({ session, title }: { session: Session; title: string }) {
+  const isCloudSession = session.backend === 'cloud'
   const projects = useQuery(projectsQuery)
   const projectPath = session.runtime_ref?.project_path || session.runtime_ref?.cwd
-  const project = projects.data?.find((item) => item.path === projectPath)?.name
+  const project = projects.data?.find((item) => item.id === session.space_id)?.name
     ?? projectPath?.split(/[\\/]+/).filter(Boolean).at(-1)
   const edited = relativeTime(session.updated_at)
 
@@ -25,12 +26,17 @@ export function SessionHoverDetails({ session, title }: { session: Session; titl
           </time>
         )}
       </div>
-      {project && (
+      {isCloudSession ? (
+        <div className="mt-1 flex items-center gap-1.5 text-ink-2">
+          <Cloud size={13} className="shrink-0 text-primary" aria-hidden />
+          <span className="min-w-0 truncate">Jaz Cloud</span>
+        </div>
+      ) : project ? (
         <div className="mt-1 flex items-start gap-2 text-ink-2">
           <Folder size={14} className="mt-0.5 shrink-0" aria-hidden />
           <span className="min-w-0 break-words">{project}</span>
         </div>
-      )}
+      ) : null}
     </>
   )
 }

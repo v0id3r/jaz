@@ -9,9 +9,9 @@ import (
 	"github.com/charmbracelet/log"
 	"go.uber.org/fx"
 
-	"github.com/wins/jaz/backend/internal/identity"
-	"github.com/wins/jaz/backend/internal/sandbox"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/identity"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 type IdentityConfig struct {

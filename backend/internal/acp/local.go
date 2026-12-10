@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/agent"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/agent"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type LocalAgentRunner interface {
@@ -24,12 +24,11 @@ type LocalUtilityRunner interface {
 }
 
 type LocalAgentRequest struct {
-	Session                storage.Session
-	Message                string
-	Attachments            []storage.Attachment
-	PlanRequested          bool
-	ArtifactSurface        string
-	SystemPromptExtensions promptmodule.Modules
+	Session         storage.Session
+	Message         string
+	Attachments     []storage.Attachment
+	PlanRequested   bool
+	ArtifactSurface string
 }
 
 type LocalUtilityRequest struct {
@@ -130,14 +129,14 @@ func localModeState() ModeState {
 	}
 }
 
-func (m *Manager) spawnLocalSession(session storage.Session, agentName, cwd string, systemPromptExtensions promptmodule.Modules, state string) (*jobState, error) {
+func (m *Manager) spawnLocalSession(session storage.Session, agentName, cwd string, turnContextExtensions promptmodule.Modules, state string) (*jobState, error) {
 	session.RuntimeRef.SessionID = session.ID
 	if updated, err := m.store.ReplaceRuntimeSessionID(session.ID, "", session.ID); !updated {
 		return nil, errors.Join(err, fmt.Errorf("record local session %s", session.ID))
 	}
 	job := m.newLocalJob(session, agentName, cwd)
 	job.State = state
-	job.systemPromptExtensions = systemPromptExtensions.Strings()
+	job.turnContextExtensions = turnContextExtensions.Strings()
 	if err := m.register(job, nil); err != nil {
 		return nil, err
 	}
@@ -191,7 +190,6 @@ func (m *Manager) runLocalPrompt(ctx context.Context, job *jobState, runner Loca
 	if done == nil {
 		done = job.startTurn(CompletionInline, false, false)
 	}
-	goalRequested := currentTurnGoalRequested(job, done)
 	session, err := m.store.LoadSession(job.ID)
 	if err != nil {
 		m.failTurn(job, err)
@@ -214,9 +212,6 @@ func (m *Manager) runLocalPrompt(ctx context.Context, job *jobState, runner Loca
 	if session.RuntimeRef != nil {
 		artifactSurface = session.RuntimeRef.ArtifactSurface
 	}
-	job.mu.RLock()
-	systemPromptExtensions := job.systemPromptExtensions.Strings()
-	job.mu.RUnlock()
 	job.mu.Lock()
 	err = m.setPromptStateLocked(job, storage.PromptSending)
 	job.mu.Unlock()
@@ -226,12 +221,11 @@ func (m *Manager) runLocalPrompt(ctx context.Context, job *jobState, runner Loca
 		return
 	}
 	for event := range runner.Run(runCtx, LocalAgentRequest{
-		Session:                session,
-		Message:                goalPromptMessage(message, goalRequested),
-		Attachments:            attachments,
-		PlanRequested:          planRequested,
-		ArtifactSurface:        artifactSurface,
-		SystemPromptExtensions: systemPromptExtensions,
+		Session:         session,
+		Message:         message,
+		Attachments:     attachments,
+		PlanRequested:   planRequested,
+		ArtifactSurface: artifactSurface,
 	}) {
 		job.mu.Lock()
 		switch event.Type {
@@ -271,12 +265,12 @@ func (m *Manager) runLocalPrompt(ctx context.Context, job *jobState, runner Loca
 		finalError = ""
 	}
 	if reason, ok := job.cancelReason(); ok {
-		finalState = StateCancelled
+		finalState = stoppedTurnState(reason)
 		finalError = ""
 		finalStopReason = reason
 	}
 	if finalState == StateIdle {
-		job.setState(StateIdle, "", "")
+		job.setState(StateIdle, finalStopReason, "")
 	} else if finalState == StateCancelled {
 		if finalStopReason == "" {
 			finalStopReason = StopReasonCancelled

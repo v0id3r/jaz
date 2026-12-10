@@ -1,11 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
-import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { MentionSuggestions, MentionTextarea, useMentionInput } from '@/components/session/MentionInput'
 import { ModelSelect } from '@/components/session/ModelSelect'
 import { boardsQuery } from '@/lib/api/boards'
-import { agentSettingsQuery } from '@/lib/api/settings'
-import { enabledACPAgents, runtimeModelState } from '@/lib/agentRuntimes'
-import { useModelReasoningState } from '@/lib/modelReasoning'
+import { useAgentModelCatalog } from '@/lib/hooks/useAgentModelCatalog'
 import { pickerEffortOptions } from '@/lib/modelPicker'
 import { BoardAssignmentPicker } from './BoardAssignmentPicker'
 import { LoopExamplesPicker } from './LoopExamplesPicker'
@@ -125,7 +123,7 @@ export function ScheduleStep({
   )
 }
 
-// Step 3 — which boards carry the loop's live widget.
+// Step 3 — which boards carry the loop's live app.
 export function BoardsStep({
   draft,
   disabled,
@@ -144,7 +142,7 @@ export function BoardsStep({
       <span className="text-[12px] text-ink-3">Loading boards…</span>
     ) : boards.isError || (boards.data ?? []).length === 0 ? (
       <p className="text-[12px] text-ink-3">
-        No boards yet — create one on the Boards page to give this loop a live widget.
+        No boards yet. Create one in Apps to give this loop a live app.
       </p>
     ) : (
       <BoardAssignmentPicker
@@ -185,47 +183,40 @@ function LoopPromptCard({
     onValueChange: (prompt) => set({ prompt }),
   })
 
-  // Resolve the Settings > Agents defaults so the picker always shows the
-  // model and effort a run will actually use — never an opaque "Default".
-  const settingsQuery = useQuery(agentSettingsQuery)
-  const agentSettings = settingsQuery.data
-  const agents = useMemo(() => enabledACPAgents(agentSettings), [agentSettings])
-  const runtimeReady = settingsQuery.isSuccess
-  const runtimeAvailable = runtimeReady && agents.length > 0
-
-  useEffect(() => {
-    if (!runtimeReady) return
-    if (agents.includes(draft.runtime)) return
-    const runtime = agents[0] ?? ''
-    if (runtime === draft.runtime) return
-    set({ runtime, provider: '', model: '', reasoningEffort: '' })
-  }, [agents, draft.runtime, runtimeReady, set])
-
-  const runtimeModel = runtimeModelState(agentSettings, draft.runtime, draft.provider)
-  const { provider } = runtimeModel
-  const defaultModel = runtimeModel.defaultModel
-  const model = draft.model || defaultModel
-  const requestedEffort = draft.reasoningEffort || runtimeModel.defaultEffort
-
-  const {
-    modelSuggestions,
-    modelsLoading,
-    reasoningOptions: effortOptions,
-    effectiveReasoningEffort: reasoningEffort,
-  } = useModelReasoningState({
-    settings: agentSettings,
+  const catalog = useAgentModelCatalog({
     agent: draft.runtime,
-    model,
-    reasoningEffort: requestedEffort,
-    provider,
+    provider: draft.provider,
+    model: draft.model,
+    effort: draft.reasoningEffort,
   })
-  const reasoningEffortOverride =
-    reasoningEffort === requestedEffort ? draft.reasoningEffort : reasoningEffort
+  const runtimeAvailable = catalog.ready && catalog.agents.length > 0
+
   useEffect(() => {
+    if (!catalog.ready || catalog.defaultAgent === draft.runtime) return
+    if (!catalog.defaultAgent) {
+      set({ runtime: '', provider: '', model: '', reasoningEffort: '' })
+      return
+    }
+    const next = catalog.pickAgent(catalog.defaultAgent)
+    set({
+      runtime: next.agent,
+      provider: next.provider,
+      model: catalog.usingCloud ? catalog.model : next.model,
+      reasoningEffort: catalog.usingCloud ? catalog.effort : next.effort,
+    })
+  }, [catalog, draft.runtime, set])
+
+  const reasoningEffortOverride = catalog.usingCloud
+    ? catalog.effort
+    : catalog.effort === catalog.requestedEffort
+      ? draft.reasoningEffort
+      : catalog.effort
+  useEffect(() => {
+    if (!catalog.ready || (catalog.usingCloud && !catalog.agent)) return
     if (draft.reasoningEffort !== reasoningEffortOverride) {
       set({ reasoningEffort: reasoningEffortOverride })
     }
-  }, [draft.reasoningEffort, reasoningEffortOverride, set])
+  }, [catalog.agent, catalog.ready, catalog.usingCloud, draft.reasoningEffort, reasoningEffortOverride, set])
 
   return (
     <div>
@@ -246,24 +237,30 @@ function LoopPromptCard({
             minHeightClass="min-h-[54px]"
           />
           <div className="flex flex-wrap items-center gap-1.5">
-            {runtimeReady && !runtimeAvailable ? (
-              <span className="px-1.5 text-[13px] text-ink-3">Connect an agent in Settings</span>
+            {catalog.ready && !runtimeAvailable ? (
+              <span className="px-1.5 text-[13px] text-ink-3">
+                {catalog.usingCloud ? 'No cloud models configured' : 'Connect an agent in Settings'}
+              </span>
             ) : null}
             {runtimeAvailable ? (
               <ModelSelect
                 agent={{
-                  value: draft.runtime,
-                  options: agents,
-                  onChange: (runtime) => set({ runtime, provider: '', model: '', reasoningEffort: '' }),
+                  value: catalog.agent || draft.runtime,
+                  options: catalog.agents,
+                  items: catalog.agentItems,
+                  onChange: (runtime) => {
+                    const next = catalog.pickAgent(runtime)
+                    set({ runtime: next.agent, provider: next.provider, model: next.model, reasoningEffort: next.effort })
+                  },
                 }}
-                value={model}
-                suggestions={modelSuggestions}
-                loading={modelsLoading}
+                value={catalog.model}
+                suggestions={catalog.modelSuggestions}
+                loading={catalog.loading}
                 disabled={disabled}
                 placement="below"
                 onChange={(next) => set({ model: next.model, reasoningEffort: next.effort })}
-                effort={reasoningEffort}
-                effortOptions={pickerEffortOptions(effortOptions)}
+                effort={catalog.effort}
+                effortOptions={pickerEffortOptions(catalog.effortOptions)}
               />
             ) : null}
           </div>

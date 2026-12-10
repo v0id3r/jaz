@@ -1,21 +1,29 @@
-import { useEffect } from 'react'
-import { RouterProvider, type AnyRouter } from '@tanstack/react-router'
+import { RouterProvider, type RegisteredRouter } from '@tanstack/react-router'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { BrowserWorkspace } from '@/components/browser/BrowserWorkspace'
 import { BackendTransition } from '@/components/connection/BackendTransition'
-import { DesertEntrance } from '@/components/launch/DesertEntrance'
+import { Horizon, HorizonStatus, bootEntrance } from '@/components/launch/Horizon'
 import { LaunchScreen, ReconnectingBanner } from '@/components/launch/LaunchScreen'
 import { OnboardingGate } from '@/components/onboarding/OnboardingGate'
 import { SidePanelStateProvider } from '@/components/session/SidePanelState'
+import { apiRequestRevision } from '@/lib/api/client'
+import { AssistantTriggers } from '@/lib/assistant/AssistantTriggers'
 import { clientRuntime } from '@/lib/clientRuntime'
+import { useCloudAccount } from '@/lib/cloudAccount'
 import { useBackendChange, useConnection } from '@/lib/connection'
 import { devPreview } from '@/lib/devPreview'
+import { useLocalEvents } from '@/lib/hooks/useLocalEvents'
 import { useBotEvents } from '@/lib/hooks/useBotEvents'
+import { mountWorkspaceRoutes, workspaceRouteScope, type WorkspaceRouteScope } from '@/lib/workspaceNavigation'
 
 // The app renders while connected — and stays mounted through transient
 // losses ('reconnecting', banner over live UI) so drafts and streams survive
 // a blip. Only a sustained outage hands the window to the launch screen.
-export function App({ router }: { router: AnyRouter }) {
-  const { status } = useConnection()
+export function App({ router }: { router: RegisteredRouter }) {
+  const connection = useConnection()
+  const { status } = connection
+  const workspace = workspaceRouteScope(connection, useCloudAccount())
+  const main = clientRuntime.windowKind === 'main'
   useBotEvents()
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return
@@ -27,38 +35,48 @@ export function App({ router }: { router: AnyRouter }) {
     navigator.serviceWorker.addEventListener('message', open)
     return () => navigator.serviceWorker.removeEventListener('message', open)
   }, [router])
-  // Reset to home whenever the backend changes — done here, above the router and
-  // the onboarding gate, so it also covers landing after a fresh backend's
-  // onboarding finishes (the router mounts onto this location). The persisted
-  // route otherwise points at the previous backend's data — a thread/board/loop
-  // id the new backend doesn't have — which 404s. The launcher window lives at
-  // one route, so never yank it to home.
+  useLocalEvents()
   useBackendChange(() => {
-    if (clientRuntime.windowKind !== 'launcher') router.history.push('/')
+    if (!main && clientRuntime.windowKind !== 'launcher') router.history.push('/')
   })
 
   const connected = devPreview('launch') === null && (status === 'connected' || status === 'reconnecting')
-  const app = <RouterProvider router={router} />
   // Agents keep browsing through an outage, so their browsers and panels
   // outlive the launch screen; only a backend switch clears them.
   return (
-    <>
+    <AssistantTriggers>
       {/* plays over everything whenever the backend changes */}
       <BackendTransition />
-      {/* the boot splash lifts once the first connection attempt settles */}
-      <DesertEntrance ready={status !== 'checking'} />
-      <BrowserWorkspace>
-        <SidePanelStateProvider>
-          {connected ? (
-            <>
-              {clientRuntime.windowKind === 'main' ? <OnboardingGate>{app}</OnboardingGate> : app}
-              <ReconnectingBanner show={status === 'reconnecting'} />
-            </>
-          ) : (
-            <LaunchScreen />
-          )}
-        </SidePanelStateProvider>
-      </BrowserWorkspace>
-    </>
+      {/* the launch stage stays up until neither launch nor setup needs it */}
+      <Horizon entrance={bootEntrance}>
+        <BrowserWorkspace>
+          <SidePanelStateProvider>
+            {connected ? (
+              <>
+                {main ? (
+                  <OnboardingGate>
+                    {workspace
+                      ? <WorkspaceRouter key={JSON.stringify([workspace.owner, apiRequestRevision()])} router={router} scope={workspace} />
+                      : <HorizonStatus>Opening jaz…</HorizonStatus>}
+                  </OnboardingGate>
+                ) : <RouterProvider router={router} />}
+                <ReconnectingBanner show={status === 'reconnecting'} />
+              </>
+            ) : (
+              <LaunchScreen />
+            )}
+          </SidePanelStateProvider>
+        </BrowserWorkspace>
+      </Horizon>
+    </AssistantTriggers>
   )
+}
+
+function WorkspaceRouter({ router, scope: { owner, storageKey } }: { router: RegisteredRouter; scope: WorkspaceRouteScope }) {
+  const [ready, setReady] = useState(false)
+  useLayoutEffect(
+    () => mountWorkspaceRoutes(router, { owner, storageKey }, localStorage, () => setReady(true)),
+    [router, owner, storageKey],
+  )
+  return ready ? <RouterProvider router={router} /> : <HorizonStatus>Opening jaz…</HorizonStatus>
 }

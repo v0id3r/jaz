@@ -261,3 +261,44 @@ describe('ACP activity timeline', () => {
     expect(chronological[0].key).not.toBe(chronological[2].key)
   })
 })
+
+test('a saved app stands outside the folded work once per call, and a failed save stays inside it', () => {
+  const saved = JSON.stringify({ app_id: 'a'.repeat(26), title: 'World Clock', kind: 'artifact', version: 1 })
+  const read = { id: 'read', title: 'Read file', status: 'completed' }
+  const failed = { id: 'failed', tool_name: 'publish_app', status: 'failed', raw_output: { error: 'missing entry' } }
+  const running = { id: 'save', tool_name: 'publish_app', status: 'in_progress' }
+  const done = { ...running, status: 'completed', raw_output: saved }
+  const user = (seq, second) => ({ seq, role: 'user', content: 'Save it', created_at: new Date(second * 1000).toISOString() })
+  const timeline = buildTimeline(
+    [user(1, 0)],
+    [
+      acpEvent('thread', 'acp_tool', 1, { tool_calls: [read, failed, running] }),
+      { ...acpEvent('thread', 'acp_message', 2), content: 'Saving the clock now.' },
+      acpEvent('thread', 'acp_tool', 3, { tool_calls: [done] }),
+      { ...acpEvent('thread', 'acp_message', 4), content: 'Saved.' },
+    ].map((event, index) => ({ ...event, seq: index + 1 })),
+    'thread',
+    true,
+  )
+  const apps = timeline.chronological.filter((item) => item.kind === 'app')
+  expect(apps.map((item) => item.call)).toEqual([done])
+
+  const { workItems, resultItems } = classifyTurnItems(timeline.turns[0].items, new Set(), new Map())
+  expect(workItems.flatMap((item) => item.entries?.map((entry) => entry.call.id) ?? [])).toEqual(['read', 'failed'])
+  expect(resultItems.map((item) => item.kind === 'app' ? 'app' : item.event.content)).toEqual(['Saving the clock now.', 'app', 'Saved.'])
+})
+
+test('user and turn lifecycle events carrying text never render as assistant responses', () => {
+  const at = (second) => new Date(second * 1000).toISOString()
+  const events = [
+    { session_id: 'thread', type: 'user_message', seq: 1, at: at(1), content: 'Hello from user' },
+    { session_id: 'thread', type: 'turn_started', seq: 2, at: at(2), content: 'Hello from user' },
+    { session_id: 'thread', type: 'turn_queued', seq: 3, at: at(3), content: 'Queued prompt' },
+    { session_id: 'thread', type: 'session', seq: 4, at: at(4), content: 'Refresh signal' },
+    { session_id: 'thread', type: 'acp_message', seq: 5, at: at(5), content: 'Real assistant reply' },
+  ]
+  for (const grouped of [false, true]) {
+    const timeline = buildTimeline([], events, 'thread', grouped)
+    expect(timeline.chronological.map((item) => item.event.content)).toEqual(['Real assistant reply'])
+  }
+})

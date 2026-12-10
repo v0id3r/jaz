@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,51 +11,56 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/acpadapter"
+	"github.com/gluonfield/jaz/backend/internal/acpcredentials"
+	"github.com/gluonfield/jaz/backend/internal/agent"
+	"github.com/gluonfield/jaz/backend/internal/boards"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/coordinator"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/jazagent"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	"github.com/gluonfield/jaz/backend/internal/machinebridge"
+	"github.com/gluonfield/jaz/backend/internal/managedtool"
+	mcpruntime "github.com/gluonfield/jaz/backend/internal/mcp"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/memoryservice"
+	"github.com/gluonfield/jaz/backend/internal/mobilepush"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/oauthbroker"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	mockprovider "github.com/gluonfield/jaz/backend/internal/provider/mock"
+	openaiprovider "github.com/gluonfield/jaz/backend/internal/provider/openai"
+	"github.com/gluonfield/jaz/backend/internal/providerstore"
+	"github.com/gluonfield/jaz/backend/internal/runtimeenv"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	agentsettings "github.com/gluonfield/jaz/backend/internal/settings"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/threads"
+	"github.com/gluonfield/jaz/backend/internal/tools"
+	agentspawn "github.com/gluonfield/jaz/backend/internal/tools/agent/spawn"
+	applypatch "github.com/gluonfield/jaz/backend/internal/tools/applypatch"
+	"github.com/gluonfield/jaz/backend/internal/tools/boardapp"
+	exectool "github.com/gluonfield/jaz/backend/internal/tools/exec"
+	viewimagetool "github.com/gluonfield/jaz/backend/internal/tools/viewimage"
+	visualizetool "github.com/gluonfield/jaz/backend/internal/tools/visualize"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
+	"github.com/gluonfield/jaz/backend/internal/voice"
+	mistralvoice "github.com/gluonfield/jaz/backend/internal/voice/mistral"
+	"github.com/gluonfield/jaz/protocol/prompt"
 	"github.com/gluonfield/jazmem/pkg/jazmem"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/acpadapter"
-	"github.com/wins/jaz/backend/internal/agent"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/coordinator"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/jazagent"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	"github.com/wins/jaz/backend/internal/managedtool"
-	mcpruntime "github.com/wins/jaz/backend/internal/mcp"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/memoryservice"
-	"github.com/wins/jaz/backend/internal/mobilepush"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	"github.com/wins/jaz/backend/internal/oauthbroker"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/provider"
-	mockprovider "github.com/wins/jaz/backend/internal/provider/mock"
-	openaiprovider "github.com/wins/jaz/backend/internal/provider/openai"
-	"github.com/wins/jaz/backend/internal/providerstore"
-	"github.com/wins/jaz/backend/internal/runtimeenv"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/sandbox"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	agentsettings "github.com/wins/jaz/backend/internal/settings"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/threads"
-	"github.com/wins/jaz/backend/internal/tools"
-	agentspawn "github.com/wins/jaz/backend/internal/tools/agent/spawn"
-	applypatch "github.com/wins/jaz/backend/internal/tools/applypatch"
-	exectool "github.com/wins/jaz/backend/internal/tools/exec"
-	viewimagetool "github.com/wins/jaz/backend/internal/tools/viewimage"
-	visualizetool "github.com/wins/jaz/backend/internal/tools/visualize"
-	widgettool "github.com/wins/jaz/backend/internal/tools/widget"
-	"github.com/wins/jaz/backend/internal/visualize"
-	"github.com/wins/jaz/backend/internal/voice"
-	mistralvoice "github.com/wins/jaz/backend/internal/voice/mistral"
-	"github.com/wins/jaz/backend/internal/widgets"
 	"go.uber.org/fx"
 )
 
@@ -63,6 +69,7 @@ type Config struct {
 	Workspace        string
 	ModelProviders   map[string]provider.ModelProviderConfig
 	Skills           SkillsConfig
+	Cloud            CloudConfig
 	Voice            VoiceConfig
 	ACP              acp.Config
 	MicrosoftCopilot m365copilot.OAuthConfig
@@ -94,6 +101,10 @@ type DevicesConfig struct {
 
 type SkillsConfig struct {
 	DisableSync bool
+}
+
+type CloudConfig struct {
+	DisableMachineBridge bool
 }
 
 type VoiceConfig struct {
@@ -152,15 +163,17 @@ type Workspace string
 type Stores struct {
 	fx.Out
 
-	Store           *sqlitestore.Store
-	ACPStore        acp.Store
-	StorageStore    storage.Store
-	SessionStore    storage.SessionStore
-	SessionEvents   storage.SessionEventAppender
-	UsageEventStore storage.UsageEventStore
-	FeedStore       storage.FeedStore
-	PluginStore     storage.PluginStore
-	PluginSessions  plugins.SessionStore
+	Store            *sqlitestore.Store
+	ACPStore         acp.Store
+	StorageStore     storage.Store
+	SessionStore     storage.SessionStore
+	SessionEvents    storage.SessionEventAppender
+	UsageEventStore  storage.UsageEventStore
+	FeedStore        storage.FeedStore
+	PluginStore      storage.PluginStore
+	PluginSessions   plugins.SessionStore
+	CloudMirrorStore storage.CloudMirrorStore
+	ProjectStore     projects.Store
 }
 
 func NewRuntimeLayout(cfg Config) (runtimefiles.Layout, error) {
@@ -190,15 +203,17 @@ func NewStore(layout runtimefiles.Layout, catalog acp.AgentCatalog) (Stores, err
 		return Stores{}, err
 	}
 	return Stores{
-		Store:           store,
-		ACPStore:        store,
-		StorageStore:    store,
-		SessionStore:    store,
-		SessionEvents:   store,
-		UsageEventStore: store,
-		FeedStore:       store,
-		PluginStore:     store,
-		PluginSessions:  store,
+		Store:            store,
+		ACPStore:         store,
+		StorageStore:     store,
+		SessionStore:     store,
+		SessionEvents:    store,
+		UsageEventStore:  store,
+		FeedStore:        store,
+		PluginStore:      store,
+		PluginSessions:   store,
+		CloudMirrorStore: store,
+		ProjectStore:     store,
 	}, nil
 }
 
@@ -222,12 +237,101 @@ func NewMemory(cfg Config, layout runtimefiles.Layout) (*jazmem.Memory, error) {
 	return jazmem.Open(jazmem.Config{Root: memoryRoot, DBPath: dbPath, DisableProviderDreams: true})
 }
 
-func NewPromptBuilder(store *sqlitestore.Store, workspace Workspace, memory *memoryservice.Service, connections *connections.Service, agents acp.AgentConfigSource, installed *plugins.Store) *coordinator.Builder {
+func NewInstructionsStore(layout runtimefiles.Layout, store *sqlitestore.Store, cloud *cloudsync.Service, localProjects *projects.Service) instructions.Store {
+	fsStore := instructions.NewLocalFSStore(
+		layout.Root,
+		instructions.WithBotsRoot(layout.Bots),
+		instructions.WithBotHomeResolver(bots.HomeResolver(store)),
+		instructions.WithProjectHomeResolver(localProjects.Dir),
+	)
+	local := instructions.NewDBStore(store, layout.Root, fsStore)
+	return cloudsync.NewInstructionsStore(cloud, local)
+}
+
+func NewPromptBuilder(store *sqlitestore.Store, inst instructions.Store, cloud *cloudsync.Service, workspace Workspace, memory *memoryservice.Service, connections *connections.Service, agents acp.AgentConfigSource, installed *plugins.Store) *coordinator.Builder {
 	return coordinator.NewBuilder(store.RootDir(), string(workspace), memory.Root(), memory.Enabled).
+		WithInstructions(inst).
+		WithCloudScopeProvider(cloud.CloudScope).
 		WithConnections(connections).
 		WithAgents(agents).
 		WithBrowserEnabled(func() bool { return agentsettings.BrowserEnabled(store) }).
-		WithPluginFilter(func(id string) bool { return installed.IsEnabled(context.Background(), id) })
+		WithPluginFilter(func(id string) bool { return installed.IsEnabled(context.Background(), id) }).
+		WithPluginsDir(installed.ActivePluginsDir)
+}
+
+type machineBridgeDeps struct {
+	fx.In
+
+	Lifecycle fx.Lifecycle
+	Config    Config
+	Store     *sqlitestore.Store
+	Workspace Workspace          `optional:"true"`
+	Cloud     *cloudsync.Service `optional:"true"`
+	Logger    *log.Logger        `optional:"true"`
+}
+
+type machineBridgeOut struct {
+	fx.Out
+
+	Supervisor        *MachineBridgeSupervisor
+	Controller        machinebridge.Controller
+	ResolveACPProfile acpcredentials.Resolver
+}
+
+func NewMachineBridge(deps machineBridgeDeps) machineBridgeOut {
+	if deps.Config.Cloud.DisableMachineBridge || deps.Cloud == nil {
+		return machineBridgeOut{}
+	}
+	sup := NewMachineBridgeSupervisor(deps.Cloud, deps.Store, string(deps.Workspace), deps.Logger)
+	localMCP := mcpruntime.NewManager(deps.Store, deps.Store, tools.NewRegistry(), deps.Logger)
+	sup.callMCP = func(ctx context.Context, serverID, tool string, args json.RawMessage) (any, error) {
+		return localMCP.CallDeviceTool(ctx, serverID, tool, args)
+	}
+	deps.Lifecycle.Append(fx.StopHook(localMCP.Close))
+	return machineBridgeOut{
+		Supervisor:        sup,
+		Controller:        sup,
+		ResolveACPProfile: sup.ResolveACPProfile,
+	}
+}
+
+type cloudSyncDeps struct {
+	fx.In
+
+	Lifecycle fx.Lifecycle
+	Cloud     *cloudsync.Service
+	MCP       *mcpruntime.Manager
+	Bridge    *MachineBridgeSupervisor `optional:"true"`
+}
+
+func StartCloudSync(deps cloudSyncDeps) {
+	deps.Cloud.AddOnAccountChanged(func(ctx context.Context) {
+		deps.MCP.Refresh(ctx)
+	})
+	if deps.Bridge != nil {
+		deps.Cloud.AddOnAccountChanged(deps.Bridge.Reconcile)
+	}
+	var cancel context.CancelFunc
+	deps.Lifecycle.Append(fx.Hook{
+		OnStart: func(context.Context) error {
+			ctx, stop := context.WithCancel(context.Background())
+			cancel = stop
+			go deps.Cloud.Run(ctx)
+			if deps.Bridge != nil {
+				deps.Bridge.Start(ctx)
+			}
+			return nil
+		},
+		OnStop: func(stopCtx context.Context) error {
+			if cancel != nil {
+				cancel()
+			}
+			if deps.Bridge != nil {
+				deps.Bridge.Stop(stopCtx)
+			}
+			return nil
+		},
+	})
 }
 
 func NewACPAgentCatalog(cfg Config) acp.AgentCatalog {
@@ -348,7 +452,7 @@ func StartModelCatalogWarmup(lc fx.Lifecycle, catalog *modelcatalog.Service, log
 	})
 }
 
-func NewACPConfig(cfg Config, store *sqlitestore.Store, workspace Workspace, memory *memoryservice.Service, prompts *coordinator.Builder, catalog acp.AgentCatalog, source acp.AgentConfigSource, adapters *acpadapter.Manager, mcpServers mcpconfig.ServerReader, providerSource provider.Source, modelCatalog *modelcatalog.Service, widgetService *widgets.Service, installed *plugins.Store, msCopilot *m365copilot.AuthService, launch sandbox.Launcher) (acp.Config, error) {
+func NewACPConfig(cfg Config, store *sqlitestore.Store, inst instructions.Store, workspace Workspace, memory *memoryservice.Service, prompts *coordinator.Builder, catalog acp.AgentCatalog, source acp.AgentConfigSource, adapters *acpadapter.Manager, mcpServers acp.SessionMCPServers, providerSource provider.Source, modelCatalog *modelcatalog.Service, boardService *boards.Service, installed *plugins.Store, msCopilot *m365copilot.AuthService, resolveCloudProfile acpcredentials.Resolver, launch sandbox.Launcher) (acp.Config, error) {
 	if err := bots.MigrateHomes(store); err != nil {
 		return acp.Config{}, err
 	}
@@ -362,32 +466,30 @@ func NewACPConfig(cfg Config, store *sqlitestore.Store, workspace Workspace, mem
 	cfg.ACP.ProviderSource = providerSource
 	cfg.ACP.ModelCatalog = modelCatalog
 	cfg.ACP.SystemPrompt = prompts
+	cfg.ACP.TurnContext = prompts.TurnContext
 	cfg.ACP.ClaudePlugins = installed.ClaudePlugins
-	cfg.ACP.MCPStore = mcpServers
+	cfg.ACP.MCPServers = mcpServers
 	cfg.ACP.MicrosoftCopilot = msCopilot
 	cfg.ACP.Launcher = launch
 	// Agents of mesh-only networks are admitted by their session certificate.
 	cfg.ACP.SandboxMCPWithoutKey = len(cfg.Identity.Mesh.Require) > 0
-	promptBuilder := loops.RuntimePromptBuilder{Repo: store, PromptExtras: []func(loops.Loop, loops.Run) string{bots.RoutineInstructions(store)}}
-	if widgetService != nil {
-		promptBuilder.PromptExtras = append(promptBuilder.PromptExtras, widgetService.LoopPromptExtra)
+	cfg.ACP.ResolveCloudProfile = resolveCloudProfile
+	promptBuilder := loops.RuntimePromptBuilder{Repo: store, Extras: []func(loops.Loop, loops.Run) prompt.Section{bots.RoutineInstructions(store)}}
+	if boardService != nil {
+		promptBuilder.Extras = append(promptBuilder.Extras, boardService.LoopContext)
 	}
-	cfg.ACP.TurnNote = bots.TurnNote(store)
+	cfg.ACP.TurnNote = bots.TurnNote(store, inst)
 	cfg.ACP.SteerNote = bots.SteerNote(store)
-	cfg.ACP.ResumePrompt = func(session storage.Session) (promptmodule.Modules, error) {
-		switch session.SourceType {
-		case storage.SourceLoopRun:
-			if session.SourceID == "" {
-				return nil, nil
-			}
-			return promptBuilder.ForRun(session.SourceID, time.Now().UTC())
-		case storage.SourceBot, storage.SourceBotMember:
-			return bots.Prompt(store, session)
-		case storage.SourceBotWorker:
-			return bots.WorkerPrompt(store, session)
-		default:
-			return nil, nil
+	cfg.ACP.RuntimeContext = func(session storage.Session, runID string) (prompt.Sections, error) {
+		if runID == "" && session.SourceType == storage.SourceLoopRun {
+			runID = session.SourceID
 		}
+		sections, err := bots.RuntimeContext(store, inst, session)
+		if err != nil || runID == "" {
+			return sections, err
+		}
+		run, err := promptBuilder.ForRun(runID, time.Now().UTC())
+		return append(sections, run...), err
 	}
 	return cfg.ACP, nil
 }
@@ -396,19 +498,19 @@ func agentDefaultsSeed(catalog acp.AgentCatalog) agentsettings.AgentDefaults {
 	return agentsettings.AgentDefaultsFromCatalog(catalog)
 }
 
-func NewWidgetService(store *sqlitestore.Store, logger *log.Logger) *widgets.Service {
-	return widgets.NewService(store, logger)
+func NewBoardService(store *sqlitestore.Store, cloud *cloudsync.Service, logger *log.Logger) *boards.Service {
+	return boards.NewService(store, cloud.ActiveWorkspaceID, logger)
 }
 
-func NewWidgetSessionPublisher(service *widgets.Service, store *sqlitestore.Store) *widgets.SessionPublisher {
-	return &widgets.SessionPublisher{Service: service, Sessions: store, Loops: store}
+func NewBoardSessionPublisher(service *boards.Service, store *sqlitestore.Store) *boards.SessionPublisher {
+	return &boards.SessionPublisher{Service: service, Sessions: store, Loops: store}
 }
 
-func NewThreadService(store *sqlitestore.Store) *threads.Service {
-	return threads.NewService(sqlitestore.NewSearchQueries(store), store)
+func NewThreadService(store *sqlitestore.Store, cloud *cloudsync.Service) *threads.Service {
+	return threads.NewService(sqlitestore.NewSearchQueries(store), store).WithWorkspace(cloud.ActiveWorkspaceID)
 }
 
-func NewToolRegistry(commandManager *exectool.CommandManager, workspace Workspace, manager *acp.Manager, store *sqlitestore.Store, events *sessionevents.Bus, widgetPublisher *widgets.SessionPublisher, visualizations *visualize.Service) *tools.Registry {
+func NewToolRegistry(commandManager *exectool.CommandManager, workspace Workspace, manager *acp.Manager, store *sqlitestore.Store, events *sessionevents.Bus, boardPublisher *boards.SessionPublisher, visualizations *visualize.Service) *tools.Registry {
 	return tools.NewRegistry(
 		&exectool.ExecCommandTool{Manager: commandManager, Workspace: string(workspace)},
 		&exectool.WriteStdinTool{Manager: commandManager},
@@ -417,32 +519,13 @@ func NewToolRegistry(commandManager *exectool.CommandManager, workspace Workspac
 			ExtraRoots: []string{loops.AutomationsDir(store.RootDir())},
 			PathScope:  applypatch.AbsolutePaths,
 		},
-		&visualizetool.ReadMeTool{Visualize: visualizations},
+		&visualizetool.GuideTool{Visualize: visualizations},
 		&visualizetool.ShowCanvasTool{Visualize: visualizations},
-		&visualizetool.ShowWidgetTool{},
-		&widgettool.PublishTool{Publisher: widgetPublisher},
+		&visualizetool.ShowArtifactTool{},
+		&boardapp.PublishTool{Publisher: boardPublisher},
 		&viewimagetool.Tool{Workspace: string(workspace)},
 		&agentspawn.Tool{Service: manager},
 	)
-}
-
-func StartMCPManager(lc fx.Lifecycle, manager *mcpruntime.Manager, agents *acp.Manager, logger *log.Logger) {
-	agents.SetMCPRevisionSource(manager)
-	lc.Append(fx.Hook{
-		// Connecting to MCP servers must never block or fail startup: a slow or
-		// unreachable server would otherwise blow the lifecycle start deadline and
-		// take the whole backend down. Refresh in the background on its own context
-		// so the server comes up immediately regardless of MCP connectivity.
-		OnStart: func(ctx context.Context) error {
-			manager.RefreshLocal(ctx)
-			go manager.Run()
-			return nil
-		},
-		OnStop: func(context.Context) error {
-			manager.Close()
-			return nil
-		},
-	})
 }
 
 func StartPluginRefresh(lc fx.Lifecycle, cfg Config, service *plugins.Service, logger *log.Logger) {
@@ -681,12 +764,18 @@ func newTTS(cfg VoiceConfig) (voice.TTS, error) {
 }
 
 func NewAgent(cfg Config, modelProvider provider.Provider, registry *tools.Registry) *agent.Agent {
+	eager := make(map[string]bool)
+	for _, definition := range registry.Definitions() {
+		name := tools.DefinitionName(definition)
+		if registry.HasOutside(name, mcpruntime.RegistryGroup, mcpruntime.BuiltinRegistryGroup) {
+			eager[name] = true
+		}
+	}
 	return &agent.Agent{
 		Provider: modelProvider,
 		Tools:    registry,
 		DeferTools: func(name string) bool {
-			return registry.InGroup(mcpruntime.RegistryGroup, name) ||
-				registry.InGroup(mcpruntime.BuiltinRegistryGroup, name)
+			return !eager[name]
 		},
 		MaxTurns: agent.DefaultMaxTurns,
 	}
@@ -718,42 +807,23 @@ func completeACP(ctx context.Context, a *agent.Agent, store *sqlitestore.Store, 
 		return
 	}
 	defer unlock()
-	messages, err := store.LoadMessages(job.ParentID)
-	if err != nil {
-		logger.Error("loading parent messages failed", "parent", job.ParentID, "error", err)
-		setStoredSessionError(store, job.ParentID, err.Error())
-		return
-	}
-	// Append-only: a full-list save would clobber rows persisted after our load.
-	completion := provider.DeveloperMessage(acp.CompletionPrompt(job, "the user"))
-	if err := store.AppendMessages(job.ParentID, completion); err != nil {
-		logger.Error("appending completion note failed", "parent", job.ParentID, "error", err)
-		setStoredSessionError(store, job.ParentID, err.Error())
-		return
-	}
-	messages = append(messages, completion)
-	// Same per-turn prompt rules as Jaz turns: derive fresh, never persist
-	// (older sessions stored it as their first message; skip that copy).
-	for len(messages) > 0 && messages[0].OfSystem != nil {
-		messages = messages[1:]
-	}
-	prompt, err := prompts.SystemPrompt()
-	if err != nil {
-		logger.Error("building system prompt failed", "parent", job.ParentID, "error", err)
-		setStoredSessionError(store, job.ParentID, err.Error())
-		return
-	}
-	if prompt := strings.TrimSpace(prompt); prompt != "" {
-		messages = append([]provider.Message{provider.SystemMessage(prompt)}, messages...)
-	}
 	ctx = sessioncontext.WithSessionID(ctx, job.ParentID)
-	result, err := a.Complete(ctx, provider.Request{
-		Provider:        parent.ModelProvider,
-		Model:           parent.Model,
-		ReasoningEffort: parent.ReasoningEffort,
-		Messages:        messages,
-		Tools:           jazagent.ToolDefinitionsForSurface(a.Tools, ""),
+	turn, err := jazagent.BuildRequest(ctx, store, prompts, jazagent.Request{
+		Session:    parent,
+		Message:    acp.CompletionPrompt(job, "the user"),
+		Completion: true,
 	})
+	if err != nil {
+		logger.Error("building parent completion failed", "parent", job.ParentID, "error", err)
+		setStoredSessionError(store, job.ParentID, err.Error())
+		return
+	}
+	surface := ""
+	if parent.RuntimeRef != nil {
+		surface = parent.RuntimeRef.ArtifactSurface
+		ctx = sessioncontext.WithCWD(ctx, parent.RuntimeRef.Cwd)
+	}
+	result, err := a.Complete(ctx, turn.ProviderRequest(parent, jazagent.ToolDefinitionsForSurface(a.Tools, surface)))
 	if err != nil {
 		logger.Error("coordinator follow-up failed", "parent", job.ParentID, "error", err)
 		content := fmt.Sprintf("ACP session %s finished, but coordinator follow-up failed: %v", job.Slug, err)
@@ -762,8 +832,10 @@ func completeACP(ctx context.Context, a *agent.Agent, store *sqlitestore.Store, 
 		events.Publish(sessionevents.Event{SessionID: job.ParentID, Type: "assistant", Content: content, ACP: acp.EventFromJob(job)})
 		return
 	}
-	if len(result.Messages) > len(messages) {
-		_ = store.AppendMessages(job.ParentID, result.Messages[len(messages):]...)
+	if err := jazagent.SaveSnapshot(store, job.ParentID, &turn, agent.StreamEvent{Messages: result.Messages, MediaRefs: result.MediaRefs}); err != nil {
+		setStoredSessionError(store, job.ParentID, err.Error())
+		logger.Error("saving parent completion failed", "parent", job.ParentID, "error", err)
+		return
 	}
 	_ = store.AddUsage(job.ParentID, storage.Usage{
 		InputTokens:           result.Usage.InputTokens,

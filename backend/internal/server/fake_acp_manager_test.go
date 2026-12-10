@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type fakeACPManager struct {
@@ -34,6 +34,7 @@ type fakeACPManager struct {
 	internalErr    error
 	compactErr     error
 	steerErr       error
+	onSteer        func()
 	steerSupported bool
 	sideErr        error
 	answerErr      error
@@ -56,6 +57,8 @@ func (f *fakeACPManager) ResumeInterruptedTurn(ctx context.Context, id string) e
 	_, err := f.StartInternalTurn(ctx, acp.InternalTurnRequest{Session: id, Message: "Continue from where you left off."})
 	return err
 }
+
+func (f *fakeACPManager) RetireFinishedAgent(string) {}
 
 func (f *fakeACPManager) CreateSession(_ context.Context, req acp.SpawnRequest) (storage.Session, error) {
 	f.mu.Lock()
@@ -159,6 +162,23 @@ func (f *fakeACPManager) SendNow(ctx context.Context, req acp.SendRequest) (acp.
 	return f.Send(ctx, req)
 }
 
+func (f *fakeACPManager) Input(ctx context.Context, req acp.SteerRequest) (acp.Job, error) {
+	return f.SendNow(ctx, req)
+}
+
+func (f *fakeACPManager) Interrupt(ctx context.Context, req acp.SendRequest) (acp.Job, error) {
+	req.Completion = acp.CompletionAsync
+	f.mu.Lock()
+	state := f.job.State
+	f.mu.Unlock()
+	if state == acp.StateRunning || state == acp.StateStarting {
+		if _, err := f.Cancel(ctx, req.Session); err != nil {
+			return acp.Job{}, err
+		}
+	}
+	return f.Send(ctx, req)
+}
+
 func (f *fakeACPManager) StartInternalTurn(_ context.Context, req acp.InternalTurnRequest) (acp.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -183,6 +203,12 @@ func (f *fakeACPManager) Compact(ctx context.Context, req acp.CompactRequest) (a
 }
 
 func (f *fakeACPManager) Steer(ctx context.Context, req acp.SteerRequest) (acp.Job, error) {
+	f.mu.Lock()
+	hook := f.onSteer
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.steerSupported {

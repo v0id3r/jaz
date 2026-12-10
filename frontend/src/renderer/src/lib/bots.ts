@@ -1,8 +1,10 @@
-import type { ACPPermission, Attachment, Bot, BotActivityEvent, BotAvatar, BotColor, BotFileName, BotOwed, BotShape, ChatMessage, MCPAppEvent, MCPEntrypoint, SessionEvent } from '@/lib/api/types'
+import type { ACPPermission, Attachment, Bot, BotActivityEvent, BotAvatar, BotColor, BotFileName, BotOwed, BotOwedThread, BotShape, BotThreadActivity, ChatMessage, MCPAppEvent, MCPEntrypoint, MessageDelivery, SessionEvent } from '@/lib/api/types'
+import type { ReplyTarget } from '@/lib/messageContext'
 import { messageText } from '@/lib/messageText'
 import { isPresentedApp } from '@/lib/mcpApps'
+import type { Reaction } from '@/lib/reactions'
+import { eventAnchor, messageAnchor, messageReply } from '@/lib/reply'
 import { hasPermissionSurface } from '@/lib/sessionPermissions'
-import { type SpawnedThreadView, threadRunning } from '@/lib/spawnedThreads'
 
 export const BOT_SHAPES: BotShape[] = ['circle', 'blob', 'squircle', 'pill', 'triangle', 'hex', 'cloud', 'drop']
 
@@ -39,20 +41,127 @@ export function botMood(bot: Pick<Bot, 'status' | 'waiting' | 'thinking' | 'work
   return bot.away ? 'away' : 'idle'
 }
 
-export function taskStateLabel(task: Pick<BotOwed, 'status' | 'moving' | 'blocked' | 'stalled' | 'threads'>): string {
-  if (task.status === 'completed') return 'Done'
-  if (task.status === 'cancelled') return 'Dropped'
-  if (task.status === 'stopped') return 'Stopped'
-  if (task.status === 'waiting_for_user') return 'Waiting for you'
-  if (task.blocked) return 'Waiting on another task'
-  if (task.moving) return 'Working'
-  if (task.threads?.some((thread) => thread.state === 'finished' || thread.state === 'failed')) return 'Not delivered yet'
-  if (task.stalled) return 'Needs follow-up'
-  return task.status === 'pending' ? 'Not started' : 'In progress'
+// The groups a bot's tasks are listed under, in the order they show.
+export const TASK_GROUPS = ['Waiting for you', 'In progress', 'Queued', 'Done', 'Stopped'] as const
+
+// A task's state in a few words and the group it is listed under; `detail`
+// marks a state that says more than its group's name does.
+export type TaskState = [label: string, group: (typeof TASK_GROUPS)[number], detail?: true]
+
+export function taskState(task: Pick<BotOwed, 'status' | 'moving' | 'blocked' | 'stalled' | 'threads'>): TaskState {
+  if (task.status === 'completed') return ['Done', 'Done']
+  if (task.status === 'cancelled') return ['Dropped', 'Stopped', true]
+  if (task.status === 'stopped') return ['Stopped', 'Stopped']
+  if (task.status === 'waiting_for_user') return ['Waiting for you', 'Waiting for you']
+  if (task.blocked) return ['Waiting on another task', 'Queued', true]
+  if (task.moving) return ['Working', 'In progress']
+  if (task.threads?.some((thread) => thread.state === 'finished' || thread.state === 'failed')) return ['Not delivered yet', 'In progress', true]
+  if (task.stalled) return ['Needs follow-up', 'In progress', true]
+  return task.status === 'pending' ? ['Not started', 'Queued'] : ['In progress', 'In progress']
 }
 
 export function taskName(task: Pick<BotOwed, 'name' | 'request'>): string {
-  return task.name || task.request.split(/;\s*done when\b/i, 1)[0] || task.request
+  const named = task.name?.trim()
+  if (named) return named
+  const firstLine = task.request
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean) ?? task.request
+  const concise = firstLine.split(/;\s*done when\b/i, 1)[0]?.replace(/\s+/g, ' ').trim()
+  return concise || firstLine.replace(/\s+/g, ' ').trim() || task.request
+}
+
+// A task's text in a couple of lines: its whole sentences while they fit,
+// else its whole words.
+export function taskBrief(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+  if (line.length <= 180) return line
+  const cut = line.slice(0, 181)
+  return cut.match(/^.{60,}[.!?](?= )/)?.[0] ?? `${cut.replace(/\s+\S*$/, '')}…`
+}
+
+export type ConnectedTaskThread = {
+  id: string
+  depth: number
+  thread?: BotOwedThread
+  activity?: BotThreadActivity
+}
+
+type ConnectedEdge = Omit<ConnectedTaskThread, 'depth'>
+
+// Every thread connected to a task in display order: directly linked threads
+// plus any descendant threads spawned under them (from parent_id and
+// activity.started), deduplicated and cycle-safe so each thread appears once.
+export function connectedTaskThreads(
+  task: Pick<BotOwed, 'threads'>,
+  started: Record<string, BotThreadActivity[]> = {},
+): ConnectedTaskThread[] {
+  const directById = new Map<string, BotOwedThread>()
+  const uniqueDirect: BotOwedThread[] = []
+  for (const raw of task.threads ?? []) {
+    const id = raw.id.trim()
+    if (!id || directById.has(id)) continue
+    const normalized = id === raw.id ? raw : { ...raw, id }
+    directById.set(id, normalized)
+    uniqueDirect.push(normalized)
+  }
+  if (!uniqueDirect.length) return []
+
+  const childrenByParent = new Map<string, Map<string, ConnectedEdge>>()
+  const record = (parentId: string, edge: ConnectedEdge) => {
+    if (!parentId || edge.id === parentId) return
+    let children = childrenByParent.get(parentId)
+    if (!children) {
+      children = new Map()
+      childrenByParent.set(parentId, children)
+    }
+    if (!children.has(edge.id)) children.set(edge.id, edge)
+  }
+
+  for (const [rawParentId, items] of Object.entries(started)) {
+    const parentId = rawParentId.trim()
+    for (const item of items ?? []) {
+      const childId = item.thread_id?.trim()
+      if (!childId) continue
+      record(parentId, { id: childId, thread: directById.get(childId), activity: item })
+    }
+  }
+  for (const thread of uniqueDirect) {
+    const parentId = thread.parent_id?.trim()
+    if (parentId) record(parentId, { id: thread.id, thread })
+  }
+
+  const nestedChildIds = new Set<string>()
+  const scannedParents = new Set<string>()
+  const queue = uniqueDirect.map((thread) => thread.id)
+  for (let i = 0; i < queue.length; i++) {
+    const parentId = queue[i]
+    if (scannedParents.has(parentId)) continue
+    scannedParents.add(parentId)
+    for (const childId of childrenByParent.get(parentId)?.keys() ?? []) {
+      nestedChildIds.add(childId)
+      queue.push(childId)
+    }
+  }
+
+  const rows: ConnectedTaskThread[] = []
+  const visited = new Set<string>()
+  const append = (entry: ConnectedEdge, depth: number) => {
+    if (visited.has(entry.id)) return
+    visited.add(entry.id)
+    rows.push({ ...entry, depth })
+    for (const child of childrenByParent.get(entry.id)?.values() ?? []) {
+      append(child, depth + 1)
+    }
+  }
+
+  for (const thread of uniqueDirect) {
+    if (!nestedChildIds.has(thread.id)) append({ id: thread.id, thread }, 0)
+  }
+  for (const thread of uniqueDirect) {
+    if (!visited.has(thread.id)) append({ id: thread.id, thread }, 0)
+  }
+  return rows
 }
 
 // What a bot's identity files are called on screen.
@@ -74,10 +183,14 @@ export function randomAvatar(): BotAvatar {
 }
 
 const LAST_BOT_KEY = 'jaz.lastBot'
+const lastBotStorageKey = (workspaceId?: string) =>
+  workspaceId && workspaceId !== 'local' ? `${LAST_BOT_KEY}:${workspaceId}` : LAST_BOT_KEY
 
 // The Bots tab returns to the chat the user left, as Chat returns to its thread.
-export const lastBotId = () => localStorage.getItem(LAST_BOT_KEY) ?? undefined
-export const rememberBot = (id: string) => localStorage.setItem(LAST_BOT_KEY, id)
+export const lastBotId = (workspaceId?: string) =>
+  localStorage.getItem(lastBotStorageKey(workspaceId)) ?? undefined
+export const rememberBot = (id: string, workspaceId?: string) =>
+  localStorage.setItem(lastBotStorageKey(workspaceId), id)
 
 const TARGET_PREFIX = 'bot:'
 
@@ -131,8 +244,10 @@ export function botAvatars(bot: Bot, bots: Bot[]): BotAvatar[] {
   return members.length ? members : [bot.avatar]
 }
 
-export type ChatEntry = { seq?: number } & (
-  | { kind: 'user'; key: string; at: string; text: string; attachments?: Attachment[]; attachmentSessionId?: string }
+// `anchor` is the key a reply names a message by; `reply` the earlier message a
+// sent one answers; `reactions` the emoji it was given.
+export type ChatEntry = { seq?: number; anchor?: string; reactions?: Reaction[] } & (
+  | { kind: 'user'; key: string; at: string; text: string; attachments?: Attachment[]; attachmentSessionId?: string; delivery?: MessageDelivery; reply?: ReplyTarget }
   | { kind: 'bot'; key: string; at: string; botId?: string; name: string; text: string }
   | { kind: 'activity'; key: string; at: string; event: SessionEvent }
   | { kind: 'app'; key: string; at: string; app: MCPAppEvent }
@@ -146,10 +261,10 @@ type ChatTurn = {
   activity?: BotActivityEvent
 }
 
-export type BotWork = { doing?: string }
+export type BotWork = { doing?: string; more?: number }
 
-// A bot's chat, read from its thread in one pass: what people typed, what bots
-// sent with send_message, presented apps, questions with their answers, and
+// A bot's chat, read from its thread: what people typed, what bots
+// sent with send_message, spoken turns, presented apps, answered questions, and
 // activity rows. Lookups and work for other bots stay private.
 // A bot's turn opens when the person speaks to it or an activity, such as a
 // routine or another bot's message, starts work; messaging another bot or a
@@ -166,11 +281,14 @@ export function botChat(
   self: { id: string; name: string },
   entrypoints: MCPEntrypoint[],
 ): { entries: ChatEntry[]; work: BotWork; waiting: boolean } {
+  const spoken = new Set(events.flatMap(({ voice }) =>
+    voice?.role === 'user' ? [JSON.stringify([voice.call_id, voice.text])] : [],
+  ))
   const items = [
     ...messages.flatMap((message) =>
       message.role === 'user' && message.from_user ? [{ at: message.created_at, message, event: undefined }] : [],
     ),
-    ...events.map((event) => ({ at: event.at, message: undefined, event })),
+    ...events.map((event) => ({ at: event.voice?.at ?? event.at, message: undefined, event })),
   ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
   const entries: ChatEntry[] = []
   const questions = new Map<string, Extract<ChatEntry, { kind: 'question' }>>()
@@ -182,15 +300,20 @@ export function botChat(
   const sent = new Map<string, number>()
   for (const { at, message, event } of items) {
     if (message) {
+      turn = { at, user: true }
       const text = messageText(message)
+      if (message.blocks?.some((block) => block.type === 'voice_context' && spoken.has(JSON.stringify([block.id, text])))) continue
       const repeat = sent.get(text) ?? 0
       sent.set(text, repeat + 1)
       entries.push({
         kind: 'user', key: `message:${repeat}:${text}`, at, text,
         attachments: message.blocks?.filter((block) => block.type === 'attachment'),
         attachmentSessionId: self.id,
+        delivery: message.delivery,
+        anchor: messageAnchor(message),
+        reply: messageReply(message),
+        reactions: message.reactions,
       })
-      turn = { at, user: true }
       continue
     }
     const key = `${event.session_id}:${event.seq ?? at}`
@@ -200,8 +323,14 @@ export function botChat(
       turn = activity ? { at, user: false, activity } : { at, user: true }
     }
     if (room) {
-      if (room.speaker === 'user') entries.push({ kind: 'user', key, at, seq: event.seq, text: room.text, attachments: room.attachments, attachmentSessionId: self.id })
-      else entries.push({ kind: 'bot', key, at, seq: event.seq, botId: room.bot_id, name: room.name, text: room.text })
+      const said = { key, at, seq: event.source_seq ?? event.seq, anchor: eventAnchor(event), reactions: event.reactions, text: room.text }
+      if (room.speaker === 'user') entries.push({ ...said, kind: 'user', attachments: room.attachments, attachmentSessionId: self.id })
+      else entries.push({ ...said, kind: 'bot', botId: room.bot_id, name: room.name })
+    } else if (event.voice) {
+      const voice = event.voice
+      const said = { key: voice.call_id + ':' + voice.id, at, text: voice.text }
+      if (voice.role === 'user') entries.push({ ...said, kind: 'user' })
+      else entries.push({ ...said, kind: 'bot', botId: self.id, name: self.name })
     } else if (activity) {
       if (activity.kind === 'unreachable') entries.push({ kind: 'activity', key, at, event })
     } else if (event.type === 'mcp_app' && event.mcp_app && (event.mcp_app.presented || turn?.user || turn?.activity?.kind === 'routine') && isPresentedApp(event.mcp_app, entrypoints)) {
@@ -232,17 +361,42 @@ export function botChat(
 
 // What a bot's running subtasks have it doing, said as one person doing
 // several things at once.
-export function subtasksDoing(threads: SpawnedThreadView[]): string | undefined {
-  const titles = threads.filter(threadRunning).map((thread) => thread.title || thread.slug)
-  return titles.length ? `working on ${titles.join(', ')}` : undefined
+export function subtasksDoing(activeTitles: string[]): BotWork | undefined {
+  if (!activeTitles.length) return
+  const titles = activeTitles.map(shortWorkTitle).filter(Boolean).slice(0, 2)
+  if (!titles.length) return { doing: activeTitles.length === 1 ? 'working on a thread' : `working on ${activeTitles.length} threads` }
+  return { doing: `working on ${titles.join(', ')}`, more: activeTitles.length - titles.length }
+}
+
+const titleSegments = new Intl.Segmenter()
+const pathStart = /(?:[a-z][\w+.-]*:)?(?:[\p{L}\p{N}_.~%+-]+[\\/]+|[\\/]+(?=\S))|[\p{L}\p{N}_.-]*\.[a-z][\w-]*\b/iu
+
+function shortWorkTitle(title: string): string {
+  const line = title.trimStart().split(/\r\n?|\n/, 1)[0]
+  const clean = line
+    .replace(/^\s*(?:#{1,6}|>|[-+*]|\d+[.)])\s+/, '')
+    .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/(`+)(.+?)\1/g, (code, _delimiter, content: string) => pathStart.test(content) ? '' : code)
+    .split(pathStart, 1)[0]
+    .replace(/[`*]|\b_+|_+\b|~~/g, '')
+    .replace(/\s+/g, ' ')
+    .trimStart()
+    .replace(/[\s"'([,:;–—-]+$/, '')
+  const segments = Array.from(titleSegments.segment(clean), ({ segment }) => segment)
+  if (segments.length <= 26) return clean
+  const prefix = segments.slice(0, 25).join('')
+  return `${prefix.replace(/\s+\S*$/, '') || prefix}…`
 }
 
 function busyWith(activity?: BotActivityEvent): string | undefined {
-  switch (activity?.kind) {
+  if (!activity) return
+  const label = shortWorkTitle(activity.label)
+  if (!label) return
+  switch (activity.kind) {
     case 'message_received':
-      return `working on ${activity.label}'s message`
+      return `working on ${label}'s message`
     case 'routine':
-      return `running ${activity.label}`
+      return `running ${label}`
   }
   return undefined
 }

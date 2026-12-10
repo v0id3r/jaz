@@ -8,6 +8,12 @@ import { BROWSER_CLOSE_SHORTCUT_CHANNEL } from '@shared/browserCloseShortcut'
 import { BROWSER_PASSKEY_FALLBACK_CHANNEL } from '@shared/preview'
 import { BROWSER_PROFILE_CHANNELS, type BrowserProfileAPI } from '@shared/browserProfile'
 import { LOCAL_BACKEND_TRANSPORT_URL } from '@shared/localBackend'
+import type { DictationAPI, DictationEvent } from '@shared/dictation'
+
+// Stands in for the native speech process, unavailable until a suite turns it
+// on: the renderer then starts and stops a session as in the app, and the
+// suite plays the events that process would send.
+const dictation = { available: false, id: '', handlers: new Set<Parameters<DictationAPI['onEvent']>[0]>() }
 
 if (process.env.JAZ_BROWSER_SMOKE_SUITE === 'google-passkeys') {
   process.getBuiltinModule('module').createRequire(`${process.env.JAZ_BROWSER_SMOKE_DIR}/preload.js`)('./index.js')
@@ -21,6 +27,18 @@ if (process.env.JAZ_BROWSER_SMOKE_SUITE === 'google-passkeys') {
     import: (id, selection) => ipcRenderer.invoke(BROWSER_PROFILE_CHANNELS.import, id, selection),
   } satisfies BrowserProfileAPI,
   windowKind: 'main',
+  dictation: {
+    availability: async () => dictation.available ? { available: true } : { available: false, reason: 'No suite is dictating.' },
+    start: async (id) => {
+      dictation.id = id
+    },
+    stop: async () => {},
+    cancel: async () => {},
+    onEvent: (handler) => {
+      dictation.handlers.add(handler)
+      return () => dictation.handlers.delete(handler)
+    },
+  } satisfies DictationAPI,
   inspectDroppedFile,
   openExternalURL: (url: string) => ipcRenderer.send('jaz:open-external-url', url),
   onOpenPreviewURL: (handler: (url: string) => void) => {
@@ -70,5 +88,9 @@ contextBridge.exposeInMainWorld('smoke', {
   reducedMotion: (reduce: boolean) => ipcRenderer.invoke('smoke:reduced-motion', reduce),
   resize: (width: number, height: number) => ipcRenderer.invoke('smoke:resize', width, height),
   dropFolder: (x: number, y: number) => ipcRenderer.invoke('smoke:drop-folder', x, y),
+  dictationAvailable: (available: boolean) => {
+    dictation.available = available
+  },
+  dictation: (event: DictationEvent) => dictation.handlers.forEach((handler) => handler(dictation.id, event)),
   result: (result: unknown) => ipcRenderer.send('smoke:result', result),
 })

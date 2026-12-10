@@ -10,20 +10,22 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/httpapi"
-	devicesapi "github.com/wins/jaz/backend/internal/httpapi/devices"
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	"github.com/wins/jaz/backend/internal/mesh"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
+	devicesapi "github.com/gluonfield/jaz/backend/internal/httpapi/devices"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	"github.com/gluonfield/jaz/backend/internal/mesh"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
 )
+
+type ResourceTicket = deviceauth.ResourceTicket
 
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := s.AuthKey
-		if key == "" || r.URL.Path == "/health" || publicDeviceRequest(r) || publicOAuthCallback(r) {
+		if key == "" || isPublicRoute(r) || publicDeviceRequest(r) {
 			next.ServeHTTP(w, r.WithContext(contextWithClientInfo(r, deviceauth.Principal{})))
 			return
 		}
@@ -45,6 +47,10 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			}
 			principal := deviceauth.Principal{Kind: deviceauth.PrincipalRoot}
 			next.ServeHTTP(w, r.WithContext(contextWithClientInfo(r, principal)))
+			return
+		}
+		if granted := s.authenticateSessionFileGrant(r); granted != nil {
+			next.ServeHTTP(w, granted)
 			return
 		}
 		token := requestAuthKey(r)
@@ -135,6 +141,13 @@ func contextWithClientInfo(r *http.Request, principal deviceauth.Principal) cont
 	return sessioncontext.WithClientPlatform(ctx, requestClientPlatform(r))
 }
 
+func isPublicRoute(r *http.Request) bool {
+	if r.Method == http.MethodGet && (r.URL.Path == "/health" || r.URL.Path == "/.well-known/jaz-server") {
+		return true
+	}
+	return publicOAuthCallback(r)
+}
+
 func requestClientPlatform(r *http.Request) string {
 	if platform := strings.TrimSpace(r.Header.Get(clientPlatformHeader)); platform != "" {
 		switch platform {
@@ -221,8 +234,34 @@ func queryAuthAllowed(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
-	if r.URL.Path == "/v1/bots/events" {
+	if r.URL.Path == "/v1/bots/events" || r.URL.Path == "/v1/local/events" || r.URL.Path == "/v1/org/icon" {
 		return true
+	}
+	if spacePath, ok := strings.CutPrefix(r.URL.Path, "/v1/spaces/"); ok {
+		spaceID, overview := strings.CutSuffix(spacePath, "/overview/events")
+		return overview && spaceID != "" && !strings.Contains(spaceID, "/")
+	}
+	if runPath, ok := strings.CutPrefix(r.URL.Path, "/v1/runs/"); ok {
+		runID, rest, hasRest := strings.Cut(runPath, "/")
+		if hasRest && runID != "" {
+			if filePath, isFiles := strings.CutPrefix(rest, "files/"); isFiles && filePath != "" {
+				return true
+			}
+		}
+		return false
+	}
+	if threadPath, ok := strings.CutPrefix(r.URL.Path, "/v1/threads/"); ok {
+		threadID, action, _ := strings.Cut(threadPath, "/")
+		if threadID == "" {
+			return false
+		}
+		if action == "events" {
+			return true
+		}
+		screenshot, isScreenshot := strings.CutPrefix(action, "swarm/screenshots/")
+		seq, index, hasIndex := strings.Cut(screenshot, "/")
+		return isScreenshot && hasIndex && seq != "" && index != "" &&
+			strings.Trim(seq, "0123456789") == "" && strings.Trim(index, "0123456789") == ""
 	}
 	sessionPath := strings.TrimPrefix(r.URL.Path, "/v1/sessions/")
 	if sessionPath == r.URL.Path {
@@ -233,8 +272,7 @@ func queryAuthAllowed(r *http.Request) bool {
 		return false
 	}
 	return action == "events" ||
-		strings.HasPrefix(action, "attachments/") ||
-		(action == "file" && rawSessionFileRequested(r))
+		strings.HasPrefix(action, "attachments/")
 }
 
 func internalMCPRequest(r *http.Request) bool {

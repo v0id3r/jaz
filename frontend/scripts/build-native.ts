@@ -30,4 +30,5 @@ if (process.platform === 'darwin') {
   )
   compile('resources/bin/jaz-device-key', 'native/device-key/main.swift')
   compile('resources/macos/jaz-notch', 'native/notch/main.swift')
+  compile('resources/macos/jaz-keychain', 'native/keychain/main.swift')
 }

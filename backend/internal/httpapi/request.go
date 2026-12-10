@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -19,16 +21,32 @@ func RequestInfoFrom(r *http.Request) RequestInfo {
 	}
 }
 
+// QueryBool reads an optional boolean query parameter, false when absent.
+func QueryBool(r *http.Request, name string) (bool, error) {
+	value := r.URL.Query().Get(name)
+	if value == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean", name)
+	}
+	return b, nil
+}
+
 func RequestBaseURL(r *http.Request) string {
-	host := firstHeaderValue(r.Header.Get("X-Forwarded-Host"))
+	var host, proto string
+	if LoopbackRequest(r) {
+		host = firstHeaderValue(r.Header.Get("X-Forwarded-Host"))
+		proto = strings.ToLower(firstHeaderValue(r.Header.Get("X-Forwarded-Proto")))
+	}
 	if host == "" {
 		host = strings.TrimSpace(r.Host)
 	}
 	if host == "" {
 		return ""
 	}
-	proto := firstHeaderValue(r.Header.Get("X-Forwarded-Proto"))
-	if proto == "" {
+	if proto != "http" && proto != "https" {
 		proto = "http"
 		if r.TLS != nil {
 			proto = "https"

@@ -1,18 +1,28 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	_ "time/tzdata"
 
-	"github.com/wins/jaz/backend/internal/mesh"
-	"github.com/wins/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/codexauthbridge"
+	"github.com/gluonfield/jaz/backend/internal/desktopfiles"
+	"github.com/gluonfield/jaz/backend/internal/mesh"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
 )
 
 func main() {
 	args, action := commandArgs(os.Args[1:])
+	if action != mainDesktopFiles && codexauthbridge.Enabled(os.Args[1:]) {
+		if err := codexauthbridge.Run(context.Background(), os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "Codex workspace authentication:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	switch action {
 	case mainHelp:
 		usage(os.Stdout)
@@ -23,15 +33,15 @@ func main() {
 	case mainInvalid:
 		usage(os.Stderr)
 		os.Exit(2)
-	case mainDevices:
-		if err := runDevices(args, os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, "devices:", err)
-			os.Exit(1)
-		}
-		return
 	case mainUpdate:
 		if err := runUpdate(args, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "update:", err)
+			os.Exit(1)
+		}
+		return
+	case mainDevices:
+		if err := runDevices(args, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "devices:", err)
 			os.Exit(1)
 		}
 		return
@@ -43,9 +53,21 @@ func main() {
 		os.Exit(mesh.ServeGateway(args))
 	case mainMeshHook:
 		os.Exit(mesh.Hook(args, os.Stdin, os.Stderr))
+	case mainConnectCloud:
+		if err := runConnectCloud(args, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "connect-cloud:", err)
+			os.Exit(1)
+		}
+		return
 	case mainWorktree:
 		if err := runWorktree(args); err != nil {
 			fmt.Fprintln(os.Stderr, "worktree:", err)
+			os.Exit(1)
+		}
+		return
+	case mainDesktopFiles:
+		if err := desktopfiles.Run(args, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
@@ -63,13 +85,15 @@ const (
 	mainHelp
 	mainVersion
 	mainInvalid
-	mainDevices
 	mainUpdate
+	mainDevices
 	mainSandboxAttach
 	mainRunner
 	mainMeshGateway
 	mainMeshHook
+	mainConnectCloud
 	mainWorktree
+	mainDesktopFiles
 )
 
 func commandArgs(args []string) ([]string, mainAction) {
@@ -82,10 +106,10 @@ func commandArgs(args []string) ([]string, mainAction) {
 			return nil, mainHelp
 		}
 		return args[1:], mainRun
-	case "devices":
-		return args[1:], mainDevices
 	case "update":
 		return args[1:], mainUpdate
+	case "devices":
+		return args[1:], mainDevices
 	case "sandbox-attach":
 		return args[1:], mainSandboxAttach
 	case "runner":
@@ -94,8 +118,12 @@ func commandArgs(args []string) ([]string, mainAction) {
 		return args[1:], mainMeshGateway
 	case "mesh-hook":
 		return args[1:], mainMeshHook
+	case "connect-cloud":
+		return args[1:], mainConnectCloud
 	case "worktree":
 		return args[1:], mainWorktree
+	case "desktop-files":
+		return args[1:], mainDesktopFiles
 	case "help":
 		return nil, mainHelp
 	}
@@ -116,6 +144,6 @@ func isHelp(arg string) bool {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: jaz [--addr addr] [--public-url url] [--preview-url-template url]\n       jaz --version\n       jaz update [--latest|--version vX.Y.Z]\n       jaz serve [flags]\n       jaz server [flags]\n       jaz devices [--root path]\n       jaz devices [--root path] approve <pairing-or-device-id>\n       jaz runner [--config path]\n\nRun and administer Jaz.")
+	fmt.Fprintln(w, "usage: jaz [--addr addr] [--public-url url] [--preview-url-template url]\n       jaz --version\n       jaz update [--latest|--version vX.Y.Z]\n       jaz serve [flags]\n       jaz server [flags]\n       jaz devices [--root path]\n       jaz devices [--root path] approve <pairing-or-device-id>\n       jaz runner [--config path]\n       jaz connect-cloud --url <url> --token <token> --device-id <id> [--name <display>] [--grant <id=mode:path>...] [--allow-exec]\n\nRun and administer Jaz.")
 	fmt.Fprintln(w, "\nManage Git checkouts with jaz worktree list, run, or adopt.")
 }

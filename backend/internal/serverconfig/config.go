@@ -11,6 +11,7 @@ const (
 	JazToolsMCPCompatPath = "/mcp/jaz"
 	JazmemMCPPath         = "/mcp/jazmem"
 	MCPProxyPath          = "/mcp/proxy"
+	CloudMCPPath          = "/mcp/cloud"
 )
 
 type Config struct {
@@ -35,6 +36,7 @@ type URLs struct {
 	JazToolsMCP string
 	JazmemMCP   string
 	MCPProxy    string
+	CloudMCP    string
 }
 
 func New(addr string, publicURL ...string) Config {
@@ -51,6 +53,7 @@ func NewURLs(config Config) URLs {
 		JazToolsMCP: base + JazToolsMCPPath,
 		JazmemMCP:   base + JazmemMCPPath,
 		MCPProxy:    base + MCPProxyPath,
+		CloudMCP:    base + CloudMCPPath,
 	}
 }
 

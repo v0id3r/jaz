@@ -21,7 +21,7 @@ afterEach(() => {
   }
 })
 
-function fixture({ start, registration, principal = 'device', deviceId = 'identity', deviceProof = false } = {}) {
+function fixture({ start, registration, principal = 'device', deviceId = 'identity', deviceProof = false, localEnabled = true } = {}) {
   delete process.env.ELECTRON_RENDERER_URL
   const url = 'app://jaz/index.html'
   const listeners = new Map()
@@ -34,6 +34,8 @@ function fixture({ start, registration, principal = 'device', deviceId = 'identi
   let stopped = 0
   let keyChecks = 0
   const service = module.exports.createConnectionSession({
+    rendererPath: '/fixture/app/out/renderer/index.html',
+    localEnabled,
     startLocal: async () => {
       starts += 1
       return start ? start() : { ok: true, url: 'http://127.0.0.1:5299', key: 'root-grant' }
@@ -75,7 +77,7 @@ function fixture({ start, registration, principal = 'device', deviceId = 'identi
     value.navigate = (target = url) => {
       contents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
       contents.mainFrame = { url: target, send: (_name, message) => value.messages.push(message) }
-      contents.emit('did-frame-navigate', null, target, 200, '', true)
+      contents.emit('did-navigate', null, target, 200, '')
     }
     service.attach(value, owner)
     value.navigate()
@@ -128,7 +130,7 @@ test('handoff accepts actual app windows and exact documents, with owner-only pu
   const guest = f.window(false, 'webview')
   expect(() => guest.read()).toThrow('trusted')
   const outsider = { ...owner.event(), sender: { id: 999, getType: () => 'window', mainFrame: owner.webContents.mainFrame } }
-  expect(() => owner.call({ operation: 'read' }, outsider)).toThrow('document')
+  expect(owner.call({ operation: 'read' }, outsider)).toBeNull()
 })
 
 test('local registration in proof mode keeps no token and checks access with the device key', async () => {
@@ -151,6 +153,8 @@ test('owner reload during local registration resumes one flight and rejects the 
   const first = owner.read()
   const pending = owner.call({ operation: 'begin', document: first.document, url: 'http://127.0.0.1:5299' })
   const old = owner.local(first.document, pending.revision).catch((error) => error)
+  owner.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+  expect(owner.read()).toMatchObject({ document: first.document, snapshot: { phase: 'pending' } })
   owner.navigate()
   const next = owner.read()
   expect(next.snapshot.localPending).toBe(true)
@@ -247,4 +251,15 @@ test('local to remote to local waits for outstanding issuance and discards its l
   expect(owner.read().snapshot.phase).toBe('pending')
   owner.call({ operation: 'commit', document, revision: next.revision, session })
   expect(owner.read().snapshot.session.token).toBe('jaz_device-bearer')
+})
+
+test('disabling local backend rejects loopback session start and local IPC', async () => {
+  const f = fixture({ localEnabled: false })
+  const owner = f.window(true)
+  const document = owner.read().document
+  expect(() => owner.call({ operation: 'begin', document, url: 'http://127.0.0.1:5299' })).toThrow('disabled')
+  await expect(owner.local(document, 0)).rejects.toThrow('disabled')
+  expect(f.counts().starts).toBe(0)
+  const remote = owner.call({ operation: 'begin', document, url: 'https://cloud.example' })
+  expect(remote.url).toBe('https://cloud.example')
 })

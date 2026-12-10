@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/messagepayload"
+	"github.com/gluonfield/jaz/backend/internal/messagepayload"
 )
 
 const (
@@ -13,6 +13,7 @@ const (
 	ContextTypeBrowserAnnotation = messagepayload.ContextTypeBrowserAnnotation
 	ContextTypeCanvas            = messagepayload.ContextTypeCanvas
 	ContextTypeApp               = messagepayload.ContextTypeApp
+	ContextTypeReply             = messagepayload.ContextTypeReply
 )
 
 type MessageContext = messagepayload.MessageContext
@@ -27,6 +28,45 @@ func SelectionContexts(selections []string) []MessageContext {
 
 func NormalizeMessageContexts(contexts []MessageContext) []MessageContext {
 	return messagepayload.NormalizeMessageContexts(contexts)
+}
+
+func VoiceDelegationKey(contexts []MessageContext) string {
+	return messagepayload.VoiceDelegationKey(contexts)
+}
+
+func HasInputMessageReceipt(store Store, sessionID, clientRequestID string, contexts []MessageContext) (bool, error) {
+	var voiceID, requestID string
+	for _, item := range NormalizeMessageContexts(contexts) {
+		if item.Type == ContextTypeVoice && item.ID != "" && item.RequestID != "" {
+			voiceID, requestID = item.ID, item.RequestID
+			break
+		}
+	}
+	if voiceID == "" && clientRequestID == "" {
+		return false, nil
+	}
+	reader, ok := store.(MessageRecordReader)
+	if !ok {
+		return false, nil
+	}
+	records, err := reader.LoadMessageRecords(sessionID)
+	if err != nil {
+		return false, err
+	}
+	for _, record := range records {
+		if record.Role != "user" {
+			continue
+		}
+		for _, block := range record.Blocks {
+			if voiceID != "" && block.Type == BlockTypeVoiceContext && block.ID == voiceID && block.RequestID == requestID {
+				return true, nil
+			}
+			if clientRequestID != "" && block.Type == BlockTypeClientRequest && block.RequestID == clientRequestID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func HasMessageContent(message string, contexts []MessageContext, attachments []Attachment) bool {

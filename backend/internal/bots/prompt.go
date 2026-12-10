@@ -1,18 +1,21 @@
 package bots
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/protocol/prompt"
 )
 
 // Prompt assembles a bot's identity, saved prompt and scoped home instructions.
-func Prompt(store PromptStore, session storage.Session) (promptmodule.Modules, error) {
+func Prompt(store PromptStore, inst instructions.Store, session storage.Session) (promptmodule.Modules, error) {
 	var identity string
 	if session.SourceType == storage.SourceBotMember {
 		membership, err := store.LoadMembershipByThread(session.ID)
@@ -37,15 +40,28 @@ func Prompt(store PromptStore, session storage.Session) (promptmodule.Modules, e
 	if identity == "" {
 		identity = identityPrompt(session.Title, record.Main)
 	}
-	instructions, err := homeInstructions(session)
+	botRules, err := homeInstructions(inst, session)
 	if err != nil {
 		return nil, err
 	}
-	return promptmodule.New(identity, record.Prompt, instructions, workspaceInstructions(record.Workspaces)), nil
+	return promptmodule.New(identity, record.Prompt, botRules), nil
 }
 
-// WorkerPrompt attaches its owner's durable bot knowledge and linked projects
-// to each bot-created thread, including a thread restored after restart.
+func RuntimeContext(store PromptStore, inst instructions.Store, session storage.Session) (prompt.Sections, error) {
+	var modules promptmodule.Modules
+	var err error
+	switch session.SourceType {
+	case storage.SourceBot, storage.SourceBotMember:
+		modules, err = Prompt(store, inst, session)
+	case storage.SourceBotWorker:
+		modules, err = WorkerPrompt(store, session)
+	}
+	var sections prompt.Sections
+	sections.Add(prompt.Identity, modules.Text())
+	return sections, err
+}
+
+// WorkerPrompt gives a bot-created thread access to its owner's durable knowledge.
 func WorkerPrompt(store PromptStore, session storage.Session) (promptmodule.Modules, error) {
 	if session.SourceType != storage.SourceBotWorker || session.SourceID == "" {
 		return nil, nil
@@ -57,32 +73,20 @@ func WorkerPrompt(store PromptStore, session storage.Session) (promptmodule.Modu
 	if bot.RuntimeRef == nil {
 		return nil, fmt.Errorf("bot %s has no runtime home", bot.ID)
 	}
-	record, err := store.LoadBot(bot.ID)
-	if err != nil {
-		return nil, err
-	}
 	identity := fmt.Sprintf("## Shared context from %s\n\nYou are a work thread for this persistent Jaz bot. Its private home is %s; read MEMORY.md there before starting so this task uses the bot's durable knowledge. The bot's coordination rules do not replace your task instructions. Keep task state in this thread and return the result to the bot that started you.\n", bot.Title, bot.RuntimeRef.Cwd)
-	return promptmodule.New(identity, workspaceInstructions(record.Workspaces)), nil
+	return promptmodule.New(identity), nil
 }
 
-func workspaceInstructions(workspaces []string) string {
-	if len(workspaces) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("## Linked project workspaces\n\nThese project folders are connected as tools for your work. Their files remain in their source folders; read each relevant AGENTS.md/SOUL.md before making changes. Select a listed folder as the working directory for a child thread. Your persistent bot memory remains in the bot home and is not copied into project files.\n")
-	for _, workspace := range workspaces {
-		fmt.Fprintf(&b, "- %s\n", workspace)
-	}
-	return b.String()
-}
-
-func homeInstructions(bot storage.Session) (string, error) {
+func homeInstructions(inst instructions.Store, bot storage.Session) (string, error) {
 	if bot.RuntimeRef == nil || bot.RuntimeRef.Cwd == "" {
 		return "", nil
 	}
-	file, err := readFile(bot.RuntimeRef.Cwd, instructionsFile)
-	return file.Content, err
+	doc, err := inst.Get(context.Background(), instructions.Key{
+		Scope:   instructions.ScopeBot,
+		ScopeID: bot.ID,
+		Kind:    instructions.KindBots,
+	})
+	return doc.Content, err
 }
 
 func identityPrompt(name string, main bool) string {
@@ -190,20 +194,16 @@ Act by default within the user's authorization: choose the sensible option, go a
 
 // RoutineInstructions gives a worker its owner's knowledge and task-tool usage,
 // without inheriting its identity or coordinator duties.
-func RoutineInstructions(store PromptStore) func(loops.Loop, loops.Run) string {
-	return func(loop loops.Loop, _ loops.Run) string {
+func RoutineInstructions(store PromptStore) func(loops.Loop, loops.Run) prompt.Section {
+	return func(loop loops.Loop, _ loops.Run) prompt.Section {
 		bot, err := store.LoadSession(loop.BotID)
 		if err != nil || bot.SourceType != storage.SourceBot {
-			return ""
+			return prompt.Section{}
 		}
 		if bot.RuntimeRef == nil || bot.RuntimeRef.Cwd == "" {
-			return taskLifecycleSection
+			return prompt.Section{Kind: prompt.Identity, Text: taskLifecycleSection}
 		}
-		record, err := store.LoadBot(bot.ID)
-		if err != nil {
-			return fmt.Sprintf("Before you start, read %s in your bot's home, %s.", memoryFile, bot.RuntimeRef.Cwd) + taskLifecycleSection
-		}
-		return fmt.Sprintf("Before you start, read %s in your bot's home, %s.\n\n%s", memoryFile, bot.RuntimeRef.Cwd, workspaceInstructions(record.Workspaces)) + taskLifecycleSection
+		return prompt.Section{Kind: prompt.Identity, Text: fmt.Sprintf("Before you start, read %s in your bot's home, %s.", memoryFile, bot.RuntimeRef.Cwd) + taskLifecycleSection}
 	}
 }
 

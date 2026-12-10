@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 const testIssuer, testAudience = "proxy.example", "https://jaz.example"

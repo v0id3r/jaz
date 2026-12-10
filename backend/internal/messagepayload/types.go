@@ -1,6 +1,7 @@
 package messagepayload
 
 import (
+	"github.com/gluonfield/jaz/protocol"
 	"slices"
 	"strings"
 )
@@ -14,53 +15,24 @@ const (
 	// ContextTypeApp is what an MCP App's view, named by its tool in ID, reports
 	// of its state through ui/update-model-context.
 	ContextTypeApp = "app"
+	// ContextTypeReply names the earlier message this one answers: ID is the
+	// key its element carries in the transcript, Role who wrote it and Text an
+	// excerpt of it.
+	ContextTypeReply = "reply"
 )
 
-type MessageContext struct {
-	ID                string             `json:"id,omitempty"`
-	Page              string             `json:"page,omitempty"`
-	RequestID         string             `json:"request_id,omitempty"`
-	Type              string             `json:"type"`
-	Text              string             `json:"text,omitempty"`
-	Comment           string             `json:"comment,omitempty"`
-	BrowserAnnotation *BrowserAnnotation `json:"browser_annotation,omitempty"`
-}
-
-type BrowserAnnotation struct {
-	URL                    string                    `json:"url,omitempty"`
-	Frame                  string                    `json:"frame,omitempty"`
-	Target                 string                    `json:"target,omitempty"`
-	Selector               string                    `json:"selector,omitempty"`
-	Path                   string                    `json:"path,omitempty"`
-	NodePosition           BrowserAnnotationPosition `json:"node_position,omitempty"`
-	Viewport               BrowserAnnotationViewport `json:"viewport,omitempty"`
-	RequestedChanges       string                    `json:"requested_changes,omitempty"`
-	Comment                string                    `json:"comment,omitempty"`
-	ScreenshotAttachmentID string                    `json:"screenshot_attachment_id,omitempty"`
-}
-
-type BrowserAnnotationPosition struct {
-	X int `json:"x,omitempty"`
-	Y int `json:"y,omitempty"`
-}
-
-type BrowserAnnotationViewport struct {
-	Width  int `json:"width,omitempty"`
-	Height int `json:"height,omitempty"`
-}
-
-type Attachment struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	MimeType   string `json:"mime_type,omitempty"`
-	Size       int64  `json:"size,omitempty"`
-	URI        string `json:"uri,omitempty"`
-	ServerPath string `json:"server_path,omitempty"`
-}
+type (
+	MessageContext            = protocol.MessageContext
+	BrowserAnnotation         = protocol.BrowserAnnotation
+	BrowserAnnotationPosition = protocol.BrowserAnnotationPosition
+	BrowserAnnotationViewport = protocol.BrowserAnnotationViewport
+	Reaction                  = protocol.Reaction
+	Attachment                = protocol.Attachment
+)
 
 func HasMessageContent(message string, contexts []MessageContext, attachments []Attachment) bool {
 	return strings.TrimSpace(message) != "" || len(attachments) > 0 || slices.ContainsFunc(NormalizeMessageContexts(contexts), func(context MessageContext) bool {
-		return context.Type != ContextTypeApp && (context.Type != ContextTypeCanvas || context.ID != "")
+		return context.Type != ContextTypeApp && context.Type != ContextTypeReply && (context.Type != ContextTypeCanvas || context.ID != "")
 	})
 }
 
@@ -111,6 +83,11 @@ func NormalizeMessageContexts(contexts []MessageContext) []MessageContext {
 			if id != "" && text != "" {
 				out = append(out, MessageContext{Type: ContextTypeApp, ID: id, Text: text})
 			}
+		case ContextTypeReply:
+			text := strings.TrimSpace(context.Text)
+			if text != "" && (context.Role == "user" || context.Role == "assistant") {
+				out = append(out, MessageContext{Type: ContextTypeReply, ID: strings.TrimSpace(context.ID), Role: context.Role, Text: text})
+			}
 		case ContextTypeBrowserAnnotation:
 			annotation := NormalizeBrowserAnnotation(context.BrowserAnnotation)
 			if annotation != nil {
@@ -122,6 +99,15 @@ func NormalizeMessageContexts(contexts []MessageContext) []MessageContext {
 		return nil
 	}
 	return out
+}
+
+func VoiceDelegationKey(contexts []MessageContext) string {
+	for _, item := range NormalizeMessageContexts(contexts) {
+		if item.Type == ContextTypeVoice && item.ID != "" && item.RequestID != "" {
+			return "voice:" + item.ID + ":" + item.RequestID
+		}
+	}
+	return ""
 }
 
 func NormalizeBrowserAnnotation(annotation *BrowserAnnotation) *BrowserAnnotation {

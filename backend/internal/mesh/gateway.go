@@ -23,7 +23,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 	"github.com/spiffe/go-spiffe/v2/workloadapi"
 
-	"github.com/wins/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 )
 
 // ServeGateway is `jaz mesh-gateway`: it terminates session tunnels and

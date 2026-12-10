@@ -8,18 +8,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/app"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/coordinator"
-	"github.com/wins/jaz/backend/internal/memoryservice"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/app"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/coordinator"
+	"github.com/gluonfield/jaz/backend/internal/memoryservice"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
-func TestCodexBotPoliciesReachLaunchAndRetainedRefresh(t *testing.T) {
+func TestCodexBotPoliciesReachLaunchAndStayOutOfInput(t *testing.T) {
 	for _, source := range []string{"", storage.SourceBot} {
 		t.Run(source, func(t *testing.T) {
 			root := t.TempDir()
@@ -35,7 +38,8 @@ func TestCodexBotPoliciesReachLaunchAndRetainedRefresh(t *testing.T) {
 			t.Cleanup(func() { _ = memory.Close() })
 			requestLog := filepath.Join(root, "requests.jsonl")
 			capture := filepath.Join(root, "launch-prompt")
-			wiring, err := app.NewACPConfig(app.Config{}, store, "", memoryservice.New(memory, store, nil, ""), coordinator.NewBuilder(root, "", "", nil), nil, nil, nil, nil, nil, nil, nil, plugins.New(runtimefiles.New(root)), nil, nil)
+			inst := app.NewInstructionsStore(runtimefiles.New(root), store, cloudsync.New(store, nil), projects.New(runtimefiles.New(root), store, sessionevents.New()))
+			wiring, err := app.NewACPConfig(app.Config{}, store, inst, "", memoryservice.New(memory, store, nil, ""), coordinator.NewBuilder(root, "", "", nil), nil, nil, nil, nil, nil, nil, nil, plugins.New(runtimefiles.New(root)), nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,12 +108,9 @@ func TestCodexBotPoliciesReachLaunchAndRetainedRefresh(t *testing.T) {
 			if !resumed || len(prompts) != 2 {
 				t.Fatalf("expected fresh and resumed turns, got resumed=%v prompts=%d", resumed, len(prompts))
 			}
-			if source == storage.SourceBot {
-				assertActionConsent(t, prompts[1])
-			} else if prompts[1] != "Continue the approved work." {
-				t.Fatal("ordinary Codex resume injected an unsupported prompt refresh")
+			if strings.Contains(prompts[1], "## Irreversible actions") || strings.Contains(prompts[1], "All engineering,") {
+				t.Fatal("static policy entered the Codex user input")
 			}
-			assertBotPlanningPolicy(t, prompts[1], source == storage.SourceBot)
 			records, err := store.LoadMessageRecords(session.ID)
 			if err != nil {
 				t.Fatal(err)

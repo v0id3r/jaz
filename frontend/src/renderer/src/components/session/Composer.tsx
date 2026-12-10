@@ -21,6 +21,7 @@ import { QueuedPromptList } from './QueuedPromptList'
 import { SendButton } from './SendButton'
 import { ComposerFrame } from './ComposerFrame'
 import { ContextChip } from './ContextChip'
+import { ReplyBar } from './Reply'
 import { GoalChip, GoalUnsupportedRow } from './GoalControls'
 import { useComposerAttachments } from './useComposerAttachments'
 import { useFitsOneRow } from './useFitsOneRow'
@@ -111,6 +112,8 @@ export function ComposerCard({
   const contextsRef = useRef(contexts)
   const clearGenerationRef = useRef(0)
   contextsRef.current = contexts
+  const reply = contexts.find((context) => context.type === 'reply')
+  const chipContexts = contexts.filter((context) => context.type !== 'reply')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const planToggleDisabled = disabled || !planAvailable
   const goalToggleDisabled = disabled || !goalAvailable
@@ -158,25 +161,26 @@ export function ComposerCard({
       }
     },
   })
-  const canSendWhileStreaming = streaming && sendWhileStreaming
-  const attachmentBusy = attachmentDraft.busy || resolving
+  const sendBlocked = disabled || attachmentDraft.busy || resolving || (streaming && !sendWhileStreaming)
+  const queueHandler = streaming && !sendBlocked ? onQueuePrompt : undefined
   const hasNonTextDraftContent =
     attachmentDraft.files.length > 0 || attachmentDraft.uploaded.length > 0 || hasMessageContextContent(contextInputs(contexts))
   const hasSendableDraft = (messageEmpty: boolean) => !messageEmpty || hasNonTextDraftContent
   const hasDraftContent = hasSendableDraft(mention.isEmpty)
   const showVoiceButton = !hasDraftContent && Boolean(onVoice)
-  const submitDisabled = !hasDraftContent || disabled || attachmentBusy || (streaming && !canSendWhileStreaming)
+  const submitDisabled = !hasDraftContent || sendBlocked
   const showStopButton = !voiceActive && streaming && onStop && (!sendWhileStreaming || !hasDraftContent)
   const dictation = useDictation({
     identity: `${draftStorage}:${draftStorageKey ?? ''}`,
     disabled: disabled || voiceActive,
-    onComplete: (transcript, send) => {
+    onComplete: (transcript, submitAs) => {
       const draft = mention.currentDraft()
       const start = mention.textareaRef.current?.selectionStart ?? draft.text.length
       const end = mention.textareaRef.current?.selectionEnd ?? start
       const value = mention.insertText(dictationText(draft.text, start, end, transcript))
-      if (send) {
-        void submit(value)
+      if (submitAs) {
+        // The turn may have ended while the transcript was on its way.
+        void submit(value, (submitAs === 'queue' && queueHandler) || onSend)
       }
     },
   })
@@ -187,6 +191,14 @@ export function ComposerCard({
   const acceptSuggestion = () => {
     if (suggestion) mention.insertText(suggestion)
   }
+
+  // Choosing a message to reply to, even the same one again, moves the person
+  // to the draft; a reply the draft already held when it opened does not.
+  const shownReply = useRef(reply)
+  useEffect(() => {
+    if (reply && reply !== shownReply.current) mention.textareaRef.current?.focus()
+    shownReply.current = reply
+  }, [reply, mention.textareaRef])
 
   const setGoalRequested = useCallback((next: boolean) => {
     if (goalRequestedRef.current === next) return
@@ -299,14 +311,7 @@ export function ComposerCard({
     // Tokens expand on the way out: tagged paths become absolute, skill
     // references pass through for the agent's skill catalog to resolve.
     const trimmed = value.trim()
-    if (
-      !hasSendableDraft(trimmed === '') ||
-      disabled ||
-      attachmentBusy ||
-      (streaming && !canSendWhileStreaming)
-    ) {
-      return
-    }
+    if (sendBlocked || !hasSendableDraft(trimmed === '')) return
     const send = () =>
       handler(trimmed, {
         planRequested: planModeOn,
@@ -331,7 +336,7 @@ export function ComposerCard({
       rollback?.dispose()
     }
   }
-  const queue = streaming && onQueuePrompt && !submitDisabled ? () => void submit(mention.value(), onQueuePrompt) : undefined
+  const queue = queueHandler ? () => void submit(mention.value(), queueHandler) : undefined
 
   const textarea = (
     <MentionTextarea
@@ -351,6 +356,10 @@ export function ComposerCard({
           } else {
             void submit()
           }
+        } else if (e.key === 'Escape' && reply && onRemoveContext && !dictation.phase) {
+          e.preventDefault()
+          e.stopPropagation()
+          onRemoveContext(reply.id)
         }
       }}
     />
@@ -428,9 +437,10 @@ export function ComposerCard({
           inputRef={fileInputRef}
           onAddFiles={attachmentDraft.addFiles}
         />
-        {contexts.length > 0 ? (
+        {reply ? <ReplyBar reply={reply} onCancel={() => onRemoveContext?.(reply.id)} /> : null}
+        {chipContexts.length > 0 ? (
           <div className="flex flex-wrap gap-1 px-1.5 pt-0.5">
-            {contexts.map((context, index) => (
+            {chipContexts.map((context, index) => (
               <ContextChip
                 key={context.id}
                 index={index}
@@ -604,7 +614,7 @@ export function ComposerCard({
               textarea keeps focus for Enter and Escape. */}
           {dictation.phase ? (
             <div className="absolute inset-0 flex flex-col justify-end bg-surface">
-              <DictationControls dictation={dictation} canSend={!disabled && !attachmentBusy && (!streaming || canSendWhileStreaming)} queue={false} />
+              <DictationControls dictation={dictation} canSend={!sendBlocked} queue={Boolean(queueHandler)} />
             </div>
           ) : null}
         </div>
@@ -671,7 +681,7 @@ export function Composer({
   leftSlot?: ReactNode
   attachable?: boolean
   chat?: boolean
-  onStop: () => void
+  onStop?: () => void
   onClearGoal?: () => void
   onVoice?: () => void
   voiceActive?: boolean

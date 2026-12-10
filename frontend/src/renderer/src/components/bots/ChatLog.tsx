@@ -1,12 +1,16 @@
-import { memo, useMemo, useState, type RefObject } from 'react'
+import { memo, useMemo, useState, type ReactNode, type RefObject } from 'react'
 import { MCPAppResult } from '@/components/apps/MCPAppResult'
+import { DeliveryStatus, SendingStatus } from '@/components/session/DeliveryStatus'
 import { PresentedContent } from '@/components/session/PresentedContent'
 import { MessageActions } from '@/components/session/MessageActions'
 import { MessageAttachments } from '@/components/session/MessageAttachments'
+import { useMessageMenu } from '@/components/bots/MessageMenu'
+import { ReplyQuote } from '@/components/session/Reply'
 import { PermissionCard } from '@/components/session/TranscriptPermissions'
 import { UserMessageMarkdown } from '@/components/session/MessageMarkdown'
 import { SystemEventRow } from '@/components/session/SystemEventRow'
 import { useHistoryWindow } from '@/components/session/useHistoryWindow'
+import type { Reaction } from '@/lib/reactions'
 import type { HistoryPaging } from '@/lib/hooks/useSessionHistory'
 import type { Bot, BotAvatar as Avatar } from '@/lib/api/types'
 import { botInk, botTarget, type BotWork, type ChatEntry } from '@/lib/bots'
@@ -35,7 +39,7 @@ export function ChatLog({
   onSendPrompt,
   scrollRef,
   paging,
-  revealSeq,
+  revealAll = false,
 }: {
   entries: ChatEntry[]
   bots: Bot[]
@@ -47,7 +51,7 @@ export function ChatLog({
   onSendPrompt?: (text: string) => void
   scrollRef: RefObject<HTMLDivElement | null>
   paging: HistoryPaging
-  revealSeq?: number
+  revealAll?: boolean
 }) {
   const avatar = (id?: string) => bots.find((bot) => bot.id === id)?.avatar ?? GONE
   const mentions = useMemo(() => {
@@ -64,7 +68,7 @@ export function ChatLog({
     batch: VISIBLE_ENTRY_BATCH,
     keyAt: (index) => entries[index]?.key,
     paging,
-    showAll: Boolean(revealSeq),
+    showAll: revealAll,
   })
   // Messages newer than the open chat arrive; the rest are simply there.
   const [openedAt] = useState(Date.now)
@@ -85,15 +89,7 @@ export function ChatLog({
           <div key={entry.key} id={entry.seq ? `message-${entry.seq}` : undefined} data-message-seq={entry.seq} className={`${opensRun ? 'mt-4 first:mt-0' : 'mt-1'} ${!reduced && Date.parse(entry.at) > openedAt ? ARRIVE : ''}`}>
             {stamped ? <p className="pb-3 text-center text-[12px] text-ink-3">{messageTime(entry.at)}</p> : null}
             {entry.kind === 'user' ? (
-              <>
-                <div className="flex flex-col items-end">
-                  <MessageAttachments
-                    attachments={entry.attachments ?? []}
-                    attachmentSessionId={entry.attachmentSessionId}
-                  />
-                </div>
-                {entry.text ? <ChatBubble text={entry.text} at={entry.at} mentions={mentions} mine /> : null}
-              </>
+              <UserEntry entry={entry} mentions={mentions} />
             ) : entry.kind === 'activity' ? (
               <SystemEventRow event={entry.event} onOpen={entry.event.loop_created ? onOpenRoutines : undefined} />
             ) : entry.kind === 'app' ? (
@@ -116,51 +112,87 @@ export function ChatLog({
                       {entry.name}
                     </span>
                   ) : null}
-                  <ChatBubble text={entry.text} at={entry.at} mentions={mentions} />
+                  <ChatBubble text={entry.text} at={entry.at} mentions={mentions} anchor={entry.anchor} reactions={entry.reactions} />
                 </div>
               </div>
             )}
           </div>
         )
       })}
-      {working.map(({ bot, doing = 'working' }) => (
+      {working.map(({ bot, doing = 'working', more }) => (
         <div key={bot.id} role="status" className="mt-4 flex items-start gap-2 text-sm text-ink-3 first:mt-0">
           <BotAvatar avatar={bot.avatar} size={22} mood="working" live />
-          <div className="flex min-w-0 flex-col gap-0.5 pt-px">
-            <p>
+          <div className="flex min-w-0 items-end gap-1 pt-px">
+            <p className="line-clamp-2 min-w-0 wrap-anywhere">
               <span className="live-shimmer">
-                {bot.name} is {doing}…
+                {bot.name} is {doing}{more || doing.endsWith('…') ? '' : '…'}
               </span>
             </p>
+            {more ? <span className="live-shimmer shrink-0 whitespace-nowrap tabular-nums">{' '}and {more} more</span> : null}
           </div>
         </div>
       ))}
-      <div ref={sentinelRef} className="pointer-events-none absolute inset-x-0 top-0 h-px" aria-hidden />
+      <div ref={sentinelRef} className="pointer-events-none absolute inset-x-0 top-0 h-px [overflow-anchor:none]" aria-hidden />
     </div>
   )
 }
 
+// The person's own message. A send still waiting on the server says so beside
+// it, in the room its copy and time have, so nothing moves when that comes or
+// goes; a narrow log keeps only the clock. A refused one gains a line for the
+// way to send it again.
+function UserEntry({ entry, mentions }: {
+  entry: Extract<ChatEntry, { kind: 'user' }>
+  mentions: ReadonlyMap<string, string>
+}) {
+  const sending = entry.delivery?.state === 'sending' ? <SendingStatus labelClassName="@max-xl:sr-only" /> : null
+  return (
+    <>
+      {entry.reply ? <div className="mb-1 flex justify-end"><ReplyQuote reply={entry.reply} /></div> : null}
+      <div className="flex items-center justify-end gap-3">
+        {entry.text ? null : sending}
+        <MessageAttachments attachments={entry.attachments ?? []} attachmentSessionId={entry.attachmentSessionId} />
+      </div>
+      {entry.text ? <ChatBubble text={entry.text} at={entry.at} mentions={mentions} status={sending} anchor={entry.anchor} reactions={entry.reactions} mine /> : null}
+      {entry.delivery?.state === 'failed' ? <div className="flex justify-end"><DeliveryStatus delivery={entry.delivery} /></div> : null}
+    </>
+  )
+}
+
 // One message, rounded like a messenger's: the person's own on the right in the
-// brand tint, a bot's on the left, with copy and time beside it on hover. A
-// narrow log drops them so they never squeeze the message.
-const ChatBubble = memo(function ChatBubble({ text, at, mentions, mine = false }: {
+// brand tint, a bot's on the left, with its menu button beside it, its time
+// there on hover and its reactions under it. A narrow log drops the time so it
+// never squeezes the message.
+const ChatBubble = memo(function ChatBubble({ text, at, mentions, status, anchor, reactions, mine = false }: {
   text: string
   at: string
   mentions: ReadonlyMap<string, string>
+  // Stands in the place of the menu button and time.
+  status?: ReactNode
+  // The key a reply names this message by.
+  anchor?: string
+  reactions?: Reaction[]
   mine?: boolean
 }) {
+  const menu = useMessageMenu(anchor, mine ? 'user' : 'assistant', text, reactions)
   return (
-    <div className={`group/message flex items-center gap-3 ${mine ? 'flex-row-reverse' : ''}`}>
-      <div
-        className={`min-w-0 max-w-[84%] rounded-[20px] px-4 py-2.5 text-sm [overflow-wrap:break-word] select-text ${
-          mine ? 'bg-bubble-sent' : 'bg-surface'
-        }`}
-      >
-        <UserMessageMarkdown text={text} mentions={mentions} />
+    <div {...menu.target} className="group/message flex flex-col gap-1">
+      <div className={`flex items-center gap-3 ${mine ? 'flex-row-reverse' : ''}`}>
+        <div
+          className={`min-w-0 max-w-[84%] rounded-[20px] px-4 py-2.5 text-sm [overflow-wrap:break-word] select-text ${
+            mine ? 'bg-bubble-sent' : 'bg-surface'
+          }`}
+        >
+          <UserMessageMarkdown text={text} mentions={mentions} />
+        </div>
+        {status ?? (
+          <div className="shrink-0 whitespace-nowrap @max-xl:[&_time]:hidden">
+            <MessageActions button={menu.button} createdAt={at} mine={mine} />
+          </div>
+        )}
       </div>
-      <div className="shrink-0 whitespace-nowrap @max-xl:hidden">
-        <MessageActions text={text} createdAt={at} />
-      </div>
+      {menu.pills ? <div className={mine ? 'self-end' : 'self-start'}>{menu.pills}</div> : null}
+      {menu.menu}
     </div>
   )
 })

@@ -15,7 +15,7 @@ export interface VoiceTask {
 export type TaskUpdate = { state: 'running' | 'waiting' | 'approval' | 'completed' | 'failed' | 'cancelled' | 'superseded'; text: string }
 
 export function voiceAgentRunning(snapshot: SessionMessages): boolean {
-  return snapshot.session.status === 'running' || ['running', 'starting'].includes(snapshot.acp_state ?? '')
+  return ['running', 'queued', 'starting'].includes(snapshot.session.status) || ['running', 'starting'].includes(snapshot.acp_state ?? '')
 }
 
 function voiceTaskWindow(user: ChatMessage, snapshot: SessionMessages) {
@@ -33,8 +33,79 @@ export function voiceTaskActivity(task: VoiceTask, snapshot: SessionMessages): V
   return latest?.type === 'acp_thought' ? 'thinking' : 'working'
 }
 
-export function voiceReplyChunks(task: VoiceTask, snapshot: SessionMessages): { text: string; seq?: number }[] {
-  const replies = task.user ? voiceReplies(snapshot, voiceTaskWindow(task.user, snapshot).events) : []
+export function voiceTaskTerminalSeq(task: VoiceTask, snapshot: SessionMessages): number {
+  if (!task.user) {
+    return 0
+  }
+  const terminal = voiceTaskWindow(task.user, snapshot).events.findLast((event) =>
+    event.acp && ['idle', 'failed', 'cancelled'].includes(event.acp.state ?? ''),
+  )
+  return terminal?.seq ?? 0
+}
+
+function lastAssistantMessage(after: ChatMessage[], nextUser?: ChatMessage): ChatMessage | undefined {
+  return after.findLast((message) => message.role === 'assistant' && (!nextUser || message.seq < nextUser.seq))
+}
+
+function reconcileWrittenTail(rawWritten: string, delivered: Iterable<string>): string {
+  const trimmedWritten = rawWritten.trim()
+  if (!trimmedWritten) {
+    return ''
+  }
+  const segments = [...delivered].filter(Boolean)
+  if (!segments.length) {
+    return rawWritten
+  }
+  let cursor = 0
+  let matched = false
+  const unheard: string[] = []
+  for (const segment of segments) {
+    if (segment === rawWritten || segment.trim() === trimmedWritten || segment.endsWith(rawWritten)) {
+      return ''
+    }
+    if (rawWritten.startsWith(segment, cursor)) {
+      cursor += segment.length
+      matched = true
+    } else {
+      let start = cursor
+      if (cursor > 0) {
+        while (start < rawWritten.length && (rawWritten[start] === '\n' || rawWritten[start] === '\r')) {
+          start += 1
+        }
+      }
+      if (start > cursor && rawWritten.startsWith(segment, start)) {
+        cursor = start + segment.length
+        matched = true
+      } else {
+        const needle = segment[0] === '\n' || segment[0] === '\r' ? segment : `\n${segment}`
+        const boundary = rawWritten.indexOf(needle, cursor)
+        if (boundary >= 0) {
+          const gap = rawWritten.slice(cursor, boundary).replace(/^[\r\n]+|[\r\n]+$/g, '')
+          if (gap.trim()) {
+            unheard.push(gap)
+          }
+          cursor = boundary + needle.length
+          matched = true
+        }
+      }
+    }
+  }
+  if (!matched) {
+    return rawWritten
+  }
+  const tail = rawWritten.slice(cursor).replace(/^[\r\n]+/, '')
+  if (tail.trim()) {
+    unheard.push(tail)
+  }
+  return unheard.join('\n\n')
+}
+
+export function voiceReplyChunks(task: VoiceTask, snapshot: SessionMessages, includeWrittenFallback = false): { text: string; seq?: number }[] {
+  if (!task.user) {
+    return []
+  }
+  const window = voiceTaskWindow(task.user, snapshot)
+  const replies = voiceReplies(snapshot, window.events)
   const output = task.output ??= new Map()
   const chunks: { text: string; seq?: number }[] = []
   for (const { event: reply, text } of replies) {
@@ -51,6 +122,17 @@ export function voiceReplyChunks(task: VoiceTask, snapshot: SessionMessages): { 
       chunks.push({ text: delta, seq: reply.seq })
       output.set(key, text)
       task.outputSeq = Math.max(task.outputSeq ?? 0, reply.seq ?? 0)
+    }
+  }
+  if (includeWrittenFallback && !replies.length && snapshot.session.source_type !== 'bot') {
+    const writtenMessage = lastAssistantMessage(window.after, window.nextUser)
+    if (writtenMessage) {
+      const delta = reconcileWrittenTail(writtenMessage.content, output.values())
+      if (delta.trim()) {
+        chunks.push({ text: delta, seq: writtenMessage.seq })
+        output.set(`message:${writtenMessage.seq}`, writtenMessage.content)
+        task.outputSeq = Math.max(task.outputSeq ?? 0, writtenMessage.seq)
+      }
     }
   }
   return chunks
@@ -79,7 +161,7 @@ export function voiceTaskUpdate(task: VoiceTask, snapshot: SessionMessages): Tas
     if (error || terminal?.state === 'failed') return { state: 'failed', text: error || 'The agent task failed.' }
     // A bot's saved assistant text is its private narration, so only other
     // agents fall back to it.
-    const written = snapshot.session.source_type === 'bot' ? undefined : after.findLast((message) => message.role === 'assistant' && (!nextUser || message.seq < nextUser.seq))?.content
+    const written = snapshot.session.source_type === 'bot' ? undefined : lastAssistantMessage(after, nextUser)?.content
     const answer = voiceReplies(snapshot, events).at(-1)?.text || written
     if (answer) return { state: 'completed', text: answer }
     return { state: 'completed', text: 'The agent finished without a written answer. Check the chat for its tool results.' }

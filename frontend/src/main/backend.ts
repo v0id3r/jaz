@@ -1,9 +1,12 @@
 import { execFileSync, type ChildProcess, spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { app, powerSaveBlocker } from 'electron'
+import { join } from 'node:path'
+import { app, powerMonitor } from 'electron'
+import { createBackendEventStream } from '@main/notificationStream'
+import { setPowerActivity } from '@main/powerActivity'
 import { logMain } from './diagnostics'
+import { localBackendCommand } from './backendCommand'
 import { LOCAL_BACKEND_URL } from '@shared/localBackend'
 
 const LOCAL_HEALTH_URL = `${LOCAL_BACKEND_URL}/health`
@@ -16,7 +19,17 @@ let stderrTail = ''
 let stdoutBuffer = ''
 let startupKey = ''
 let startupRoot = ''
-let powerSaveBlockerID: number | null = null
+const backendWork = {}
+const activity = createBackendEventStream(
+  '/v1/local/events?activity=1',
+  (value) => typeof value === 'boolean' ? value : null,
+  (working) => setPowerActivity(backendWork, working),
+  () => setPowerActivity(backendWork, false),
+)
+function stopActivityStream(): void {
+  activity.stop()
+  powerMonitor.removeListener('resume', activity.reconnect)
+}
 
 type HealthStatus = {
   ok: boolean
@@ -49,7 +62,6 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const pidFilePath = (): string => join(app.getPath('userData'), 'local-backend.pid')
 const defaultRootPath = (): string => join(homedir(), '.jaz')
 const authFilePath = (root = defaultRootPath()): string => join(root, 'auth.json')
-const backendBinaryName = (): string => (process.platform === 'win32' ? 'jaz.exe' : 'jaz')
 
 function backendLog(message: string, fields: Record<string, LogValue> = {}): void {
   const suffix = Object.entries(fields)
@@ -153,19 +165,6 @@ function readLocalAuthKey(): string {
   return readAuthKey(authFilePath())
 }
 
-function startPowerSaveBlocker(): void {
-  if (powerSaveBlockerID !== null && powerSaveBlocker.isStarted(powerSaveBlockerID)) return
-  powerSaveBlockerID = powerSaveBlocker.start('prevent-app-suspension')
-}
-
-function stopPowerSaveBlocker(): void {
-  if (powerSaveBlockerID === null) return
-  if (powerSaveBlocker.isStarted(powerSaveBlockerID)) {
-    powerSaveBlocker.stop(powerSaveBlockerID)
-  }
-  powerSaveBlockerID = null
-}
-
 async function localBackendStartResult(
   health: HealthStatus,
   source: 'adopted' | 'spawned',
@@ -173,7 +172,11 @@ async function localBackendStartResult(
   const result = await localBackendResult(health, source)
   if (result.ok) {
     backendLog('ready', { source, auth_required: health.authRequired, child_pid: child?.pid })
-    if (source === 'spawned') startPowerSaveBlocker()
+    if (!health.authRequired || result.key) {
+      activity.follow({ baseUrl: LOCAL_BACKEND_URL, token: result.key ?? '' })
+      powerMonitor.removeListener('resume', activity.reconnect)
+      powerMonitor.on('resume', activity.reconnect)
+    }
   } else {
     backendLog('start result failed', { source, error: result.error })
   }
@@ -231,17 +234,13 @@ async function localBackendResult(
 }
 
 function backendSpawnSpec(): BackendSpawnSpec {
+  const { command, args, cwd = defaultRootPath() } = localBackendCommand(app.isPackaged)
   if (app.isPackaged) {
     // Run from the runtime root so application.yaml and .env can live next to
     // the server's data.
-    const bin = join(process.resourcesPath, 'bin', backendBinaryName())
-    const cwd = join(homedir(), '.jaz')
     mkdirSync(cwd, { recursive: true })
-    return { command: bin, args: [], cwd, packaged: true }
   }
-  // Dev: out/main → frontend/out/main, so the backend module sits three up.
-  const backendDir = resolve(__dirname, '../../../backend')
-  return { command: 'go', args: ['run', './cmd/jaz'], cwd: backendDir, packaged: false }
+  return { command, args, cwd, packaged: app.isPackaged }
 }
 
 function spawnBackend(): ChildProcess {
@@ -374,12 +373,14 @@ export async function startLocalBackend(): Promise<LocalBackendResult> {
       stderrTail = (stderrTail + chunk.toString()).slice(-2_000)
     })
     proc.on('error', (err) => {
-      exitError = err.message
       backendLog('child error', { pid: proc.pid, error: err.message })
-      stopPowerSaveBlocker()
-      if (child === proc) child = null
+      if (child !== proc) return
+      exitError = err.message
+      stopActivityStream()
+      child = null
     })
     proc.on('exit', (code, signal) => {
+      if (child !== proc) return
       // a nonzero exit usually leaves the real reason on stderr; signal kills
       // and clean exits get a plain message instead of "code null"
       const detail = stderrTail.trim().split('\n').at(-1)
@@ -392,8 +393,8 @@ export async function startLocalBackend(): Promise<LocalBackendResult> {
       } catch {
         // already gone
       }
-      stopPowerSaveBlocker()
-      if (child === proc) child = null
+      stopActivityStream()
+      child = null
     })
     if (proc.pid) {
       try {
@@ -428,7 +429,7 @@ export async function startLocalBackend(): Promise<LocalBackendResult> {
 }
 
 export function stopLocalBackend(reason = 'stop'): void {
-  stopPowerSaveBlocker()
+  stopActivityStream()
   const proc = takeLocalBackend()
   if (!proc) {
     backendLog('stop requested with no spawned child', { reason })
@@ -439,7 +440,7 @@ export function stopLocalBackend(reason = 'stop'): void {
 }
 
 export async function terminateLocalBackend(options: TerminateOptions = {}, reason = 'terminate'): Promise<void> {
-  stopPowerSaveBlocker()
+  stopActivityStream()
   const proc = takeLocalBackend()
   if (!proc) {
     backendLog('terminate requested with no spawned child', { reason })

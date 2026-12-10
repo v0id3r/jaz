@@ -3,19 +3,15 @@ import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useState } from 'react'
 import { agentLabel } from '@/lib/agentLabel'
 import { formatDuration } from '@/lib/format/time'
-import {
-  deriveSessionRunSignal,
-  type RunSignal,
-} from '@/lib/sessionLiveness'
+import { deriveSessionRunSignal, type RunSignal } from '@/lib/sessionLiveness'
 
+// Elapsed time shows only beside an alert; a turn that is working says so and
+// nothing else.
 function detailFor(signal: RunSignal, ageMs: number | undefined, retrying: boolean): string {
   const age = formatDuration(ageMs)
   if (signal === 'offline') return '- reconnecting'
   if (retrying) return age ? `- ${age} ago` : ''
-  if (signal === 'live') return age ? `- live ${age} ago` : '- live'
-  if (signal === 'quiet') return age ? `- quiet for ${age}` : '- quiet'
-  if (signal === 'stale') return age ? `no updates for ${age}` : 'no recent updates'
-  return ''
+  return signal === 'stale' ? `no updates for ${age}` : ''
 }
 
 export type TurnActivity = 'starting' | 'thinking' | 'working'

@@ -14,7 +14,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/gitjail"
+	"github.com/gluonfield/jaz/backend/internal/gitjail"
 )
 
 // Info is the JSON shape served to the frontend; the zero value means "not a
@@ -63,7 +63,8 @@ type Info struct {
 // Inspect collects Info for dir. It never errors: a non-repo (or missing git
 // binary) yields the zero Info, and each field degrades independently.
 func Inspect(ctx context.Context, dir string) Info {
-	if _, err := git(ctx, dir, "rev-parse", "--is-inside-work-tree"); err != nil {
+	isGit, remote := Origin(ctx, dir)
+	if !isGit {
 		return Info{}
 	}
 	info := Info{Git: true, Revision: CurrentRevision(ctx, dir)}
@@ -88,11 +89,6 @@ func Inspect(ctx context.Context, dir string) Info {
 				}
 			}
 		}
-	}
-	remote, err := git(ctx, dir, "remote", "get-url", "origin")
-	if err != nil {
-		// No origin — fall back to the first configured remote, if any.
-		remote = firstRemoteURL(ctx, dir)
 	}
 	if remote == "" {
 		return info
@@ -159,6 +155,19 @@ func mainCheckout(ctx context.Context, dir string) (root, branch string, ok bool
 	return root, branch, gitDir != common
 }
 
+// Origin reports whether dir is in a Git work tree, and the URL of its origin
+// remote or else of its first remote.
+func Origin(ctx context.Context, dir string) (bool, string) {
+	if _, err := git(ctx, dir, "rev-parse", "--is-inside-work-tree"); err != nil {
+		return false, ""
+	}
+	remote, err := git(ctx, dir, "remote", "get-url", "origin")
+	if err != nil {
+		remote = firstRemoteURL(ctx, dir)
+	}
+	return true, remote
+}
+
 // CommitAll stages everything in dir and commits it with message; a clean
 // tree is a no-op rather than an error, so callers can chain it freely.
 func CommitAll(ctx context.Context, dir, message string) error {
@@ -176,13 +185,17 @@ func CommitAll(ctx context.Context, dir, message string) error {
 	return err
 }
 
-func snapshotAll(ctx context.Context, dir, message string) error {
+func snapshotWorktree(ctx context.Context, dir, message string) error {
 	out, err := git(ctx, dir, "status", "--porcelain")
+	if err != nil || out == "" {
+		return err
+	}
+	ignored, err := git(ctx, dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
 	if err != nil {
 		return err
 	}
-	if out == "" {
-		return nil
+	if ignored != "" {
+		return fmt.Errorf("worktree contains local changes alongside ignored files")
 	}
 	if _, err := git(ctx, dir, "add", "-A"); err != nil {
 		return err
@@ -342,12 +355,11 @@ func RemoveManagedWorktree(ctx context.Context, dir, branch, message string) err
 	if current != branch {
 		return fmt.Errorf("worktree branch %q does not match %q", current, branch)
 	}
-	ignored, err := git(ctx, dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
-	if err != nil {
+	if err := checkWorktreeOperation(ctx, dir); err != nil {
 		return err
 	}
-	if ignored != "" {
-		return fmt.Errorf("worktree contains ignored files; move or remove them before pruning")
+	if err := checkWorktreeIndex(ctx, dir); err != nil {
+		return err
 	}
 	if err := checkNestedGit(dir); err != nil {
 		return err
@@ -355,11 +367,11 @@ func RemoveManagedWorktree(ctx context.Context, dir, branch, message string) err
 	if err := preserveWorktreeReflog(ctx, dir); err != nil {
 		return err
 	}
-	if err := snapshotAll(ctx, dir, message); err != nil {
+	if err := snapshotWorktree(ctx, dir, message); err != nil {
 		return err
 	}
 	// Removing the worktree directory itself takes write access to its parent.
-	if _, err := gitIn(ctx, root, gitjail.Policy{Writable: []string{dir, filepath.Dir(dir)}}, nil, "worktree", "remove", dir); err != nil {
+	if _, err := gitIn(ctx, root, gitjail.Policy{Writable: []string{dir, filepath.Dir(dir)}}, nil, "-c", "status.showUntrackedFiles=normal", "worktree", "remove", dir); err != nil {
 		return fmt.Errorf("remove worktree: %w", err)
 	}
 	return nil

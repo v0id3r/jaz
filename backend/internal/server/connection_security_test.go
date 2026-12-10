@@ -10,15 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	devicesapi "github.com/gluonfield/jaz/backend/internal/httpapi/devices"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlite "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/terminal"
 	"github.com/gorilla/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	devicesapi "github.com/wins/jaz/backend/internal/httpapi/devices"
-	"github.com/wins/jaz/backend/internal/sandbox"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlite "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/terminal"
 )
 
 func TestAuthenticatedMCPProtocol(t *testing.T) {

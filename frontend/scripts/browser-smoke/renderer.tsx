@@ -14,6 +14,10 @@ import { exerciseBrowserLayout } from './layout'
 import { exerciseAnnotations } from './annotations'
 import { exerciseSidePanelTabs } from './side-panel'
 import { exercisePluginViews } from './plugin-views'
+import { exerciseMarketplace } from './marketplace'
+import { exerciseEnvironmentPublish } from './environment-publish'
+import { exerciseCloudDesktopExecution } from './cloud-desktop-execution'
+import { exerciseCloudThreadHistory } from './cloud-thread-history'
 import { exerciseMermaid } from './mermaid'
 import { exerciseModelPicker } from './model-picker'
 import { exerciseKeyboardFocus } from './keyboard-focus'
@@ -53,7 +57,8 @@ import { exerciseConnectionSecurity } from './connection-security'
 import { exerciseBrowserVisibility } from './browser-visibility'
 import { exerciseRepoStatus } from './repo-status'
 import { exerciseBrowserStartup } from './browser-startup'
-import { apiWebSocket, setApiAuthToken, setApiBaseUrl } from '@/lib/api/client'
+import { apiBaseUrl, apiWebSocket, setApiAuthToken, setApiBaseUrl } from '@/lib/api/client'
+import type { DictationEvent } from '@shared/dictation'
 
 declare global {
   interface Window {
@@ -78,6 +83,8 @@ declare global {
       reducedMotion(reduce: boolean): Promise<void>
       resize(width: number, height: number): Promise<void>
       dropFolder(x: number, y: number): Promise<string>
+      dictationAvailable(available: boolean): void
+      dictation(event: DictationEvent): void
       result(result: unknown): void
     }
   }
@@ -128,6 +135,26 @@ function Fixture() {
         return result.result.value
       }
       const suite = new URLSearchParams(location.search).get('suite')
+      if (suite === 'cloud-thread-history') {
+        const timing = await exerciseCloudThreadHistory()
+        window.smoke.result({ ok: true, checks: ['Cached switch, resumed SSE, persisted delta and quiet revalidation', 'Cloud icons, status dots and shortcut badges keep their trailing sidebar slots'], ...timing })
+        return
+      }
+      if (suite === 'environment-publish') {
+        progress('Cloud environment publishing and New Chat handoff')
+        await exerciseEnvironmentPublish()
+        await exerciseCloudDesktopExecution()
+        window.smoke.result({ ok: true, checks: ['Publish acknowledgement, inline failures, retry, completion refresh and selected New Chat environment', 'Cloud Project stays selected across execution targets, with a per-device folder and worktree'] })
+        return
+      }
+      if (!suite || suite === 'marketplace') {
+        progress('Marketplace publisher links and logos')
+        await exerciseMarketplace()
+        if (suite === 'marketplace') {
+          window.smoke.result({ ok: true, checks: ['publisher links and installed-source fallback; logo decoding and failed-image initials'] })
+          return
+        }
+      }
       if (!suite || suite === 'tool-label-reveal') {
         progress('new tool label reveals')
         await exerciseToolLabelReveal()
@@ -151,7 +178,7 @@ function Fixture() {
         progress('browser identity, annotations and canvas referrers')
         await exerciseAnnotations()
         await exerciseCanvas()
-        await exerciseImages()
+        await exerciseImages(false)
         await browser.call({ method: 'Jaz.open', params: { url: `${location.origin}/target` } })
         await exerciseBrowserIdentity(evaluate)
         window.smoke.result({ ok: true, checks: ['native Chromium identity for app resources, side-browser navigation, fetch, page, worker and client hints; no app referrer or page globals; annotation submission/cancellation without Jaz branding; external canvas links omit referrers'] })
@@ -244,7 +271,7 @@ function Fixture() {
       }
       if (!suite || suite === 'images') {
         progress('inline images after a file overwrite')
-        await exerciseImages()
+        await exerciseImages(suite === 'images')
         if (suite === 'images') {
           window.smoke.result({ ok: true, checks: ['PNG and SVG links open fitted side-tab previews; Download file keeps the PNG filename and bytes; native folder access is unavailable without a local desktop connection; inline and expanded images retain current contents and stable streaming URLs'] })
           return
@@ -341,7 +368,7 @@ function Fixture() {
       progress('connect card sign-in from chat')
       await exerciseConnectCard()
       if (new URLSearchParams(location.search).get('suite') === 'composer') {
-        window.smoke.result({ ok: true, checks: ['accepted sends stay cleared across navigation; rejected and unsent drafts survive; new drafts remain intact; a wrapping bot chat draft spans the composer above its buttons; an empty idle thread or bot chat composer offers the predicted prompt, Tab writes it and a draft or running turn hides it; while a turn runs, hovering send offers Send now and Queue, the menu stays open on the way to it, press-and-hold opens it on touch and each row reaches its handler; Enter sends and Command-Enter queues, and holding Command turns the send button into Queue; titled controls show the app tooltip with their shortcut, at once after the first, and get their title back; Stop cancels immediately; dropped folders mention their local path and are refused on remote backends; nine attachments show four previews and a +N control without growing the composer, its menu flags failed and uploading files and removes any of them, and every remaining file sends; bot chats render a recent window and page earlier history on scroll; a bot chat opens with a hello that a new bot types first, starters send and leave once the person speaks; a bot panel lists what runs now and what the bot did by day, runs, pauses and deletes routines from their modal, and saves AGENTS.md and MEMORY.md only when edited and never over a newer write by the bot; live bot faces move, act out each change of mood once and hold still with effects off or off screen; connect cards start OAuth from chat and show the new account'] })
+        window.smoke.result({ ok: true, checks: ['accepted sends stay cleared across navigation; rejected messages can be retried and drafts stay intact; a wrapping bot chat draft spans the composer above its buttons; an empty idle thread or bot chat composer offers the predicted prompt, Tab writes it and a draft or running turn hides it; while a turn runs, hovering send offers Send now and Queue, the menu stays open on the way to it, press-and-hold opens it on touch and each row reaches its handler; Enter sends and Command-Enter queues, and holding Command turns the send button into Queue; finishing dictation with send queues from the same menu and Command-hold, and sends a queued transcript that arrives after the turn has ended; titled controls show the app tooltip with their shortcut, at once after the first, and get their title back; Stop cancels immediately; dropped folders mention their local path and are refused on remote backends; nine attachments show four previews and a +N control without growing the composer, its menu flags failed and uploading files and removes any of them, and every remaining file sends; bot chats render a recent window and page earlier history on scroll; a bot chat opens with a hello that a new bot types first, starters send and leave once the person speaks; a bot panel lists what runs now and what the bot did by day, runs, pauses and deletes routines from their modal, and saves AGENTS.md and MEMORY.md only when edited and never over a newer write by the bot; live bot faces move, act out each change of mood once and hold still with effects off or off screen; connect cards start OAuth from chat and show the new account'] })
         return
       }
       progress('Tab-only focus rings')
@@ -555,6 +582,11 @@ await tab.scroll('down', 0, targetRef)` } })
       await window.smoke.capture()
       socket.close()
       browser.dispose()
+      if (!suite) {
+        progress('Cloud environment publishing and New Chat handoff')
+        await exerciseEnvironmentPublish()
+        await exerciseCloudDesktopExecution()
+      }
       window.smoke.result({ ok: true, checks: [
           'side panel tabs: files, multiple browsers, side-chat drafts, persistent terminal, keyboard and mobile controls',
           'Overview and tabs are exclusive; independent browser tabs preserve agent control and reopen after close','new-tab links stay in Jaz without replacing preview; popup callbacks and session are preserved', 'annotation survives renderer updates and reaches the composer; cancellation cleans up', 'browser opening collapses navigation, wider defaults, pointer and keyboard resizing', 'HTTPS password save/update/fill/delete, encrypted reload, consent and origin isolation', 'Chromium AX hierarchy, diffs, hidden-frame exclusion and root-index scrolling', 'trusted AX clicks on wrapped text, closed shadows and nested frames', 'hit-tested coordinates and obscured-target rejection', 'nested debugger sessions survive document replacement', 'native Chromium identity across first navigation, fetch, page, worker and client hints', 'cursor arrival precedes input', 'trusted click and hover', 'agent typing reaches the page while the composer keeps focus and its draft', 'persistent direct CDP without overlay movement', 'zero scroll animates and hovers without scrolling', 'animated and raw-command cancellation', 'cancellation during preview URL resolution', 'webview ownership', 'MCP script through Go and Electron with verified page result', 'profile import rejects untrusted callers', 'encrypted cookies and passwords import with type selection and existing-login preservation', 'browser menu, profile selection, partial import retry, themes and narrow layout'] })

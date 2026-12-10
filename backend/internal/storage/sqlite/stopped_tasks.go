@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/botdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/eventdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/botdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/eventdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
 )
 
 func (s *Store) CheckTaskAdmission(id string) error {
@@ -29,7 +29,7 @@ func taskAdmission(ctx context.Context, q *botdb.Queries, id string) error {
 
 func queuedTaskAdmission(ctx context.Context, q *botdb.Queries, thread string, message storage.QueuedMessage) error {
 	if message.Kind == storage.QueuedMessageKindTaskWake {
-		owed, err := q.HasOwedTasks(ctx, botdb.HasOwedTasksParams{BotID: thread, NowMs: time.Now().UnixMilli()})
+		owed, err := hasOwedTasks(ctx, q, thread, time.Now().UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -37,6 +37,10 @@ func queuedTaskAdmission(ctx context.Context, q *botdb.Queries, thread string, m
 			return storage.ErrNothingStalled
 		}
 	}
+	return taskSenderAdmission(ctx, q, message)
+}
+
+func taskSenderAdmission(ctx context.Context, q *botdb.Queries, message storage.QueuedMessage) error {
 	if message.IsInternal() && message.From != "" {
 		return taskAdmission(ctx, q, message.From)
 	}
@@ -60,26 +64,20 @@ func (s *Store) TransitionCommitment(task storage.Commitment, event sessionevent
 
 func transitionCommitment(ctx context.Context, tx *sql.Tx, task storage.Commitment) error {
 	q := botdb.New(tx)
-	live, err := q.CommitmentLive(ctx, task.ID)
-	if err != nil {
-		return err
-	}
-	if live {
-		return storage.ErrCommitmentWorking
-	}
-	staged, err := q.CommitmentStaged(ctx, task.ID)
-	if err != nil {
-		return err
-	}
-	if staged {
-		return storage.ErrCommitmentStaged
-	}
-	updated, err := q.TransitionCommitment(ctx, botdb.TransitionCommitmentParams{ID: task.ID, BotID: task.BotID, Status: task.Status, Note: task.Note})
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
+	row, err := q.CommitmentActivity(ctx, task.ID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && row.BotID != task.BotID {
 		return storage.ErrCommitmentNotOpen
+	}
+	if err != nil {
+		return err
+	}
+	next, err := taskActivity(row).Transition(task.Status)
+	if err != nil {
+		return err
+	}
+	patch := storage.Commitment{ID: task.ID, BotID: task.BotID, Note: task.Note}
+	if err := writeCommitmentState(ctx, q, patch, next); err != nil {
+		return err
 	}
 	return retireCommitmentQueues(ctx, tx, task.ID, task.BotID, task.Status == storage.CommitmentPending)
 }
@@ -135,7 +133,7 @@ func retireTaskQueue(ctx context.Context, tx *sql.Tx, taskID int64, id, botID st
 	for _, message := range session.QueuedMessages {
 		retire := owned(message)
 		if bot && message.Kind == storage.QueuedMessageKindTaskWake {
-			owed, err := botdb.New(tx).HasOwedTasks(ctx, botdb.HasOwedTasksParams{BotID: id, NowMs: time.Now().UnixMilli()})
+			owed, err := hasOwedTasks(ctx, botdb.New(tx), id, time.Now().UnixMilli())
 			if err != nil {
 				return err
 			}

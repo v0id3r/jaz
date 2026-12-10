@@ -17,10 +17,12 @@ import { createPortal } from 'react-dom'
 import { layoutRect, layoutViewport } from '@/lib/dom/zoom'
 import { botsQuery } from '@/lib/api/bots'
 import { searchThreads } from '@/lib/api/search'
-import { projectsQuery, workspaceFilesQuery } from '@/lib/api/sessions'
+import { workspaceFilesQuery } from '@/lib/api/sessions'
+import { useBoundProjectFolders } from '@/lib/hooks/useBoundProjectFolders'
 import { skillsQuery } from '@/lib/api/skills'
 import type { AgentSessionCommand, ThreadSearchResult } from '@/lib/api/types'
 import { botAvatars, botTarget } from '@/lib/bots'
+import { useHasCloud } from '@/lib/cloudSession'
 import { keys } from '@/lib/query/keys'
 import { threadSearchTitle } from '@/lib/threadDisplay'
 import { ComposerSuggestions, type SuggestionItem, type SuggestionSection } from './ComposerSuggestions'
@@ -34,6 +36,7 @@ import {
 } from './composerTokens'
 import { fuzzyMatch } from './fuzzy'
 import { decodeMentions, encodeMention, mentionLabelText } from './mentionCodec'
+import { useBackspaceFallback } from './useBackspaceFallback'
 import { useComposerDraft, type ComposerDraft, type ComposerDraftStorage } from './useComposerDraft'
 
 // Result cap for the $/@ popups, mirroring Codex's file-search page size.
@@ -153,7 +156,8 @@ export function useMentionInput({
     ...workspaceFilesQuery(fileRoot ?? ''),
     enabled: fileRoot !== undefined && focused,
   })
-  const projects = useQuery({ ...projectsQuery, enabled: focused })
+  const cloud = useHasCloud()
+  const projectFolders = useBoundProjectFolders(focused && !cloud).data
   const bots = useQuery({ ...botsQuery, enabled: focused })
   const threadQuery = menuTrigger?.trigger === '@' ? menuTrigger.query : ''
   const threadSearchEnabled = focused && threadQuery.length >= 2
@@ -221,7 +225,7 @@ export function useMentionInput({
     const projectItems =
       query === ''
         ? []
-        : (projects.data ?? [])
+        : (projectFolders ?? [])
             .flatMap((project) => {
               const nameMatch = fuzzyMatch(query, project.name)
               const pathMatch = fuzzyMatch(query, project.path)
@@ -305,7 +309,7 @@ export function useMentionInput({
     if (threadItems.length > 0) sections.push({ title: 'Threads', items: threadItems })
     if (fileItems.length > 0) sections.push({ title: 'Files', items: fileItems })
     return sections
-  }, [commands, menuTrigger, skills.data, projects.data, bots.data, threadSearch.data, threadSearchEnabled, fileIndex.data])
+  }, [commands, menuTrigger, skills.data, projectFolders, bots.data, threadSearch.data, threadSearchEnabled, fileIndex.data])
 
   const flatItems = useMemo(() => sections.flatMap((section) => section.items), [sections])
   const menuOpen = menuTrigger !== null && flatItems.length > 0 && focused
@@ -334,6 +338,7 @@ export function useMentionInput({
       if (!target) return
       target.style.height = 'auto'
       target.style.height = `${Math.min(target.scrollHeight, maxHeight)}px`
+      if (mirrorRef.current) mirrorRef.current.scrollTop = target.scrollTop
     },
     [maxHeight],
   )
@@ -382,7 +387,28 @@ export function useMentionInput({
     placeCaret(pos)
   }
 
+  const applyFallbackDelete = useCallback(
+    (next: string, nextCaret: number) => {
+      setDraft({ text: next, tokens: currentDraft().tokens })
+      setCaret(nextCaret)
+      setDismissedAt((dismissed) => {
+        if (dismissed === null) return null
+        const active = findActiveTrigger(next, nextCaret)
+        return active && active.start === dismissed ? dismissed : null
+      })
+      placeCaret(nextCaret)
+    },
+    [currentDraft, placeCaret, setDraft],
+  )
+  const backspaceFallback = useBackspaceFallback({
+    textareaRef,
+    composingRef,
+    onFallbackDelete: applyFallbackDelete,
+  })
+  const cancelBackspaceFallback = backspaceFallback.cancel
+
   const reset = useCallback(() => {
+    cancelBackspaceFallback()
     clearDraft()
     setCaret(0)
     setDismissedAt(null)
@@ -391,9 +417,10 @@ export function useMentionInput({
       el.style.height = 'auto'
       el.focus()
     }
-  }, [clearDraft])
+  }, [cancelBackspaceFallback, clearDraft])
 
   const restore = (draft: ComposerDraft) => {
+    cancelBackspaceFallback()
     setDraft(draft)
     setCaret(draft.text.length)
     setDismissedAt(null)
@@ -425,6 +452,7 @@ export function useMentionInput({
   }
 
   const onChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    backspaceFallback.markNativeEdit()
     const next = e.target.value
     // setDraft prunes tokens whose display no longer occurs in the text.
     setDraft({ text: next, tokens })
@@ -450,6 +478,7 @@ export function useMentionInput({
 
   const onCompositionStart = () => {
     composingRef.current = true
+    backspaceFallback.cancel()
   }
 
   const onCompositionEnd = () => {
@@ -484,19 +513,23 @@ export function useMentionInput({
         return true
       }
     }
-    if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === 'Backspace') {
       const el = e.currentTarget
-      if (el.selectionStart === el.selectionEnd) {
-        const hit = tokenEndingAt(text, el.selectionStart, tokens)
+      const start = el.selectionStart
+      const end = el.selectionEnd
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && start !== null && start === end) {
+        const hit = tokenEndingAt(text, start, tokens)
         if (hit) {
           e.preventDefault()
-          const next = text.slice(0, hit.start) + text.slice(el.selectionStart)
+          backspaceFallback.cancel()
+          const next = text.slice(0, hit.start) + text.slice(start)
           setDraft({ text: next, tokens })
           setCaret(hit.start)
           placeCaret(hit.start)
           return true
         }
       }
+      backspaceFallback.schedule(e)
     }
     return false
   }
@@ -526,7 +559,11 @@ export function useMentionInput({
     reset,
     restore,
     onFocus: () => setFocused(true),
-    onBlur: () => setFocused(false),
+    onBlur: () => {
+      composingRef.current = false
+      backspaceFallback.cancel()
+      setFocused(false)
+    },
     onChange,
     onSelect,
     onScroll,

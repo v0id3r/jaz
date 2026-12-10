@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 // Quote blocks must survive the codec; a missing case in validateBlocks once
@@ -43,6 +43,36 @@ func TestAppendUserMessageWithSelectionContextPersists(t *testing.T) {
 	}
 	if quote == nil || quote.Text != "selected text" {
 		t.Fatalf("quote block = %#v, blocks = %#v", quote, records[0].Blocks)
+	}
+}
+
+// A reply keeps the message it answers beside the person's own words, which
+// stay clean of it.
+func TestAppendUserMessageKeepsTheMessageItAnswers(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	session, err := store.CreateSession(storage.CreateSession{Slug: "reply-context"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := storage.MessageContext{Type: storage.ContextTypeReply, ID: "m12", Role: "assistant", Text: "Here is the draft"}
+	if err := storage.AppendUserMessage(store, session.ID, "make it shorter", []storage.MessageContext{reply}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	records, err := store.LoadMessageRecords(session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || records[0].Content != "make it shorter" {
+		t.Fatalf("records = %#v", records)
+	}
+	want := storage.Block{Type: storage.BlockTypeReply, ID: "m12", Role: "assistant", Text: "Here is the draft"}
+	if got := records[0].Blocks[0]; got.Type != want.Type || got.ID != want.ID || got.Role != want.Role || got.Text != want.Text {
+		t.Fatalf("reply block = %#v, want %#v", got, want)
 	}
 }
 

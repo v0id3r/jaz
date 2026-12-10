@@ -1,6 +1,6 @@
 import { ArrowUp, ListEnd } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { IconButton } from '@/components/ui/IconButton'
+import { IconButton, type IconButtonSize } from '@/components/ui/IconButton'
 import { IconSwap } from '@/components/ui/IconSwap'
 import { KeyboardShortcut } from '@/components/ui/KeyboardShortcut'
 import { MenuRow, Popover } from '@/components/ui/Popover'
@@ -11,22 +11,30 @@ import { useMetaHeld } from '@/lib/hooks/useMetaHeld'
 // pressing and holding on touch) offers Send now and Queue with their keys,
 // and holding ⌘ turns the button itself into Queue, as ⌘↵ does in the draft.
 // The portaled menu's pointer events reach the wrapper through React, so
-// moving from the button onto the menu keeps it open.
+// moving from the button onto the menu keeps it open. Dictation's send is
+// this button too, without the keys: there Enter only finishes dictating.
 export function SendButton({
   disabled,
+  label = 'Send message',
+  size = 'md',
+  shortcuts = true,
   onSend,
   onQueue,
 }: {
   disabled: boolean
+  label?: string
+  size?: IconButtonSize
+  shortcuts?: boolean
   onSend: () => void
   onQueue?: () => void
 }) {
   const [hovered, setHovered] = useState(false)
-  const queueing = useMetaHeld(Boolean(onQueue))
-  const press = queueing && onQueue ? onQueue : onSend
+  const queue = disabled ? undefined : onQueue
+  const queueing = useMetaHeld(Boolean(queue))
+  const press = queueing && queue ? queue : onSend
   const closeTimer = useRef<number | undefined>(undefined)
   const hold = useContextMenuTrigger(() => setHovered(true))
-  const triggers = onQueue ? hold : undefined
+  const triggers = queue ? hold : undefined
   useEffect(() => () => window.clearTimeout(closeTimer.current), [])
 
   const choose = (action: () => void) => {
@@ -49,17 +57,17 @@ export function SendButton({
       }}
     >
       <Popover
-        open={hovered && Boolean(onQueue)}
+        open={hovered && Boolean(queue)}
         onClose={() => setHovered(false)}
         align="end"
         trigger={
           <IconButton
             variant="primary"
-            size="md"
+            size={size}
             className="relative after:absolute after:-inset-1"
-            aria-label="Send message"
-            aria-keyshortcuts="Enter"
-            title={onQueue ? undefined : 'Send message'}
+            aria-label={label}
+            aria-keyshortcuts={shortcuts ? 'Enter' : undefined}
+            title={queue ? undefined : label}
             disabled={disabled}
             {...triggers}
             onClick={(event) => {
@@ -73,11 +81,11 @@ export function SendButton({
           </IconButton>
         }
       >
-        <MenuRow trailing={<KeyboardShortcut modifier="" value="↵" />} onClick={() => choose(onSend)}>
+        <MenuRow trailing={shortcuts ? <KeyboardShortcut modifier="" value="↵" /> : undefined} onClick={() => choose(onSend)}>
           Send now
         </MenuRow>
-        {onQueue ? (
-          <MenuRow active={queueing} trailing={<KeyboardShortcut value="↵" />} onClick={() => choose(onQueue)}>
+        {queue ? (
+          <MenuRow active={queueing} trailing={shortcuts ? <KeyboardShortcut value="↵" /> : undefined} onClick={() => choose(queue)}>
             Queue
           </MenuRow>
         ) : null}

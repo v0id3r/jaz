@@ -6,7 +6,7 @@ import (
 	"time"
 
 	acpv2 "github.com/gluonfield/acp-transport/acp/v2"
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 )
 
 // subagentLinkV2 is one child session a v2 agent announced with

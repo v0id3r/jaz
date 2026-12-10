@@ -9,9 +9,9 @@ import (
 
 	"github.com/gluonfield/acp-transport/jsonrpc"
 	"github.com/gluonfield/acp-transport/stdio"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 func TestAgentConnectionRetainsInitialControlsAndAuth(t *testing.T) {
@@ -51,7 +51,7 @@ func TestAgentConnectionRetainsInitialControlsAndAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := events[len(events)-1]
-	last.NormalizePayload()
+	sessionevents.NormalizeStoredPayload(&last)
 	if last.Type != sessionevents.TypeAgentSession || last.AgentSession.Auth.Kind != "none" || last.AgentSession.Auth.Account != nil {
 		t.Fatalf("stored auth state = %#v", last)
 	}
@@ -88,7 +88,7 @@ func TestBackgroundTaskUpdatesSurviveIdleTurnAndStorage(t *testing.T) {
 		t.Fatalf("stored task updates = %d, want 3", len(events))
 	}
 	last := events[len(events)-1]
-	last.NormalizePayload()
+	sessionevents.NormalizeStoredPayload(&last)
 	task := last.AgentTask
 	if task == nil || task.Name != "Build" || task.State != "completed" || task.Summary != "Build succeeded" || task.CanStop || task.Usage.TotalTokens != 12 {
 		t.Fatalf("stored task = %#v", task)

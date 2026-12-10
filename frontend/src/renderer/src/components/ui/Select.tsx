@@ -2,17 +2,27 @@ import { Check, ChevronDown } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { layoutRect } from '@/lib/dom/zoom'
+import { usePlacement } from '@/lib/dom/placement'
+import { layoutRect, layoutViewport } from '@/lib/dom/zoom'
 
 export type SelectOption = { value: string; label: string; description?: string }
 
 // Codex-style dropdown: a filled trigger chip and a portalled popover menu
 // (rows with a check on the selected item and optional descriptions). Portalled
 // to the body so the menu escapes the `overflow-hidden` settings cards. The
-// plain trigger is right-aligned text that fills the rest of a settings row.
+// plain trigger is right-aligned text that fills the rest of a settings row;
+// the field trigger is a full-width form field matching `Input`.
+const MENU_HEIGHT = 280
+
 const TRIGGER = {
   chip: 'h-7 justify-between rounded-full bg-ink/10 px-3 text-[12px] text-ink hover:bg-ink/15',
   plain: 'min-w-0 flex-1 justify-end text-[13px] text-ink-2 hover:text-ink',
+  field: 'h-9 w-full justify-between rounded-control bg-bg px-3 text-[13px] text-ink ring-1 ring-border outline-none focus-visible:ring-primary aria-expanded:ring-primary',
+}
+
+function menuSide(trigger: DOMRect) {
+  const { width } = layoutViewport()
+  return trigger.left > width / 2 ? { right: width - trigger.right } : { left: trigger.left }
 }
 
 export function Select({
@@ -40,6 +50,8 @@ export function Select({
   const menuRef = useRef<HTMLDivElement>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const reduce = useReducedMotion()
+  const placed = usePlacement(menuRef, rect, 'below', 4, MENU_HEIGHT)
+  const slide = reduce ? 0 : placed?.side === 'above' ? 4 : -4
   const selectedIndex = Math.max(
     0,
     options.findIndex((o) => o.value === value),
@@ -144,7 +156,7 @@ export function Select({
       </button>
       {createPortal(
         <AnimatePresence>
-          {open && rect ? (
+          {open && rect && placed ? (
             <motion.div
               ref={menuRef}
               id={listboxId}
@@ -181,18 +193,21 @@ export function Select({
                     break
                 }
               }}
-              initial={{ opacity: 0, y: reduce ? 0 : -4 }}
+              initial={{ opacity: 0, y: slide }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: reduce ? 0 : -4 }}
+              exit={{ opacity: 0, y: slide }}
               transition={{ duration: 0.12, ease: 'easeOut' }}
               style={{
                 position: 'fixed',
-                top: rect.bottom + 4,
-                left: rect.left,
+                top: placed.top,
+                bottom: placed.bottom,
+                maxHeight: placed.maxHeight,
+                // A trigger on the right opens leftwards, so the edge never squeezes the menu.
+                ...menuSide(rect),
                 minWidth: rect.width,
                 zIndex: 'var(--z-modal)',
               }}
-              className="max-h-[280px] overflow-y-auto rounded-[8px] bg-surface p-1 shadow-xl ring-1 ring-border"
+              className="overflow-y-auto rounded-[8px] bg-surface p-1 shadow-xl ring-1 ring-border"
             >
               {options.map((option, index) => {
                 const selected = option.value === value

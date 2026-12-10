@@ -1,16 +1,27 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionview"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionview"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
+
+const defaultSSEKeepaliveInterval = 15 * time.Second
+
+func (s *Server) sseKeepalive() time.Duration {
+	if s.sseKeepaliveInterval > 0 {
+		return s.sseKeepaliveInterval
+	}
+	return defaultSSEKeepaliveInterval
+}
 
 func (s *Server) streamSessionEvents(w http.ResponseWriter, r *http.Request, sessionID string) {
 	if s.Events == nil {
@@ -27,7 +38,9 @@ func (s *Server) streamSessionEvents(w http.ResponseWriter, r *http.Request, ses
 		writeError(w, http.StatusInternalServerError, fmt.Errorf("streaming unsupported"))
 		return
 	}
-	events := s.Events.Subscribe(r.Context(), sessionID)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	events := s.Events.Subscribe(ctx, sessionID)
 	stored, err := s.Store.LoadSessionEventsAfter(sessionID, afterSeq)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -72,28 +85,54 @@ func (s *Server) streamSessionEvents(w http.ResponseWriter, r *http.Request, ses
 			}
 		}
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	startThreadEventStream(w, flusher)
 	for _, event := range replay {
-		writeSessionEventSSE(w, flusher, event)
+		writeEventFrame(w, flusher, event, false)
 	}
-	for event := range events {
+	streamWithKeepalive(w, flusher, s.sseKeepalive(), events, func(event sessionevents.Event) (bool, bool) {
 		if event.StreamSeq > 0 && event.StreamSeq <= afterSeq {
-			continue
+			return false, true
 		}
 		if event.StreamSeq > afterSeq {
 			afterSeq = event.StreamSeq
 		}
-		var ok bool
-		event, ok = storage.DisplayEvent(event)
+		visible, ok := storage.DisplayEvent(event)
 		if !ok {
-			continue
+			return false, true
 		}
-		event = sessionevents.EnsureStatelessProjection(event)
-		writeSessionEventSSE(w, flusher, event)
+		writeEventFrame(w, flusher, sessionevents.EnsureStatelessProjection(visible), false)
+		return true, true
+	})
+}
+
+func streamWithKeepalive(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	interval time.Duration,
+	events <-chan sessionevents.Event,
+	handle func(sessionevents.Event) (wrote, ok bool),
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case event, open := <-events:
+			if !open {
+				return
+			}
+			wrote, ok := handle(event)
+			if !ok {
+				return
+			}
+			if wrote {
+				ticker.Reset(interval)
+			}
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
 	}
 }
 
@@ -127,14 +166,42 @@ func parseEventSeq(raw string) (int64, error) {
 	return seq, nil
 }
 
-func writeSessionEventSSE(w http.ResponseWriter, flusher http.Flusher, event sessionevents.Event) {
-	data, err := json.Marshal(sessionview.Event(event))
+func writeEventFrame(w http.ResponseWriter, flusher http.Flusher, event sessionevents.Event, named bool) {
+	if !named && event.Type == sessionevents.TypeQueueUpdated {
+		event.Type = "assistant"
+	}
+	view := sessionview.Event(event)
+
+	var frame any = view
+	if !named && event.Seq == 0 {
+		frame = struct {
+			sessionview.EventResponse
+			Seq int64 `json:"seq,omitempty"`
+		}{EventResponse: view}
+	}
+	data, err := json.Marshal(frame)
 	if err != nil {
 		return
 	}
-	if event.StreamSeq > 0 {
-		_, _ = fmt.Fprintf(w, "id: %d\n", event.StreamSeq)
+	// Canonical (named) streams resume by canonical seq; the legacy stream by stream_seq.
+	id := event.StreamSeq
+	if named {
+		id = event.Seq
+	}
+	if id > 0 {
+		_, _ = fmt.Fprintf(w, "id: %d\n", id)
+	}
+	if named {
+		_, _ = fmt.Fprintf(w, "event: %s\n", event.Type)
 	}
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+	flusher.Flush()
+}
+
+func startThreadEventStream(w http.ResponseWriter, flusher http.Flusher) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 }

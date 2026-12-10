@@ -2,33 +2,70 @@ import { useQuery } from '@tanstack/react-query'
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { buildArtifactDocument, buildComponentDocument } from '@/lib/artifacts'
 import type { CanvasFile } from '@/lib/api/canvas'
-import { readSessionFile } from '@/lib/api/sessions'
+import { apiRequestRevision } from '@/lib/api/client'
+import { effectiveCloudRunId, localSessionPDFBlob, readSessionFile } from '@/lib/api/sessions'
+import { useObjectUrl } from '@/lib/hooks/useObjectUrl'
+import { useSessionFileRawUrl } from '@/lib/hooks/useSessionFileRawUrl'
 import { keys } from '@/lib/query/keys'
 import { MessageMarkdown } from '@/components/session/MessageMarkdown'
 import { extension, fileName, viewerFor } from './board'
 import { useCanvas } from './canvasContext'
 import { FitContent } from '@/components/canvas/FitContent'
-import { rawUrl, ViewerFrame } from './ViewerFrame'
+import { ViewerFrame } from './ViewerFrame'
 import { apiMediaCrossOrigin } from '@/lib/api/client'
-import { usePinnedUrl } from '@/lib/hooks/usePinnedUrl'
 
 const CadViewer = lazy(() => import('./CadViewer'))
 const DxfViewer = lazy(() => import('./DxfViewer'))
 
 export function FileViewer({ id, file, data }: { id: string; file: CanvasFile; data: unknown }) {
-  const { sessionId, view, focused: focusedId } = useCanvas()
-  const focused = focusedId === id
-  const [src, retry] = usePinnedUrl(rawUrl(sessionId, file))
+  const { view } = useCanvas()
+  const kind = viewerFor(file.path)
   if (!file.version) {
     return <ViewerFrame id={id}><div className="canvas-viewer-empty">File missing</div></ViewerFrame>
   }
-  switch (viewerFor(file.path)) {
+  switch (kind) {
     case 'component':
       return <ComponentFrame id={id} code={view.components[id]?.code} error={view.components[id]?.error} data={data} />
     case 'image':
+    case 'pdf':
+    case 'cad':
+    case 'dxf':
+      return <BinaryFileViewer id={id} file={file} kind={kind} />
+    case 'markdown':
+    case 'csv':
+    case 'html':
+      return <TextFileViewer id={id} file={file} data={data} />
+    case 'file':
+      return <ViewerFrame id={id}><div className="canvas-viewer-empty">{extension(file.path).toUpperCase() || 'File'}</div></ViewerFrame>
+  }
+}
+
+function BinaryFileViewer({ id, file, kind }: { id: string; file: CanvasFile; kind: 'image' | 'pdf' | 'cad' | 'dxf' }) {
+  const { sessionId, cloudRunId, focused: focusedId } = useCanvas()
+  const focused = focusedId === id
+  const localPDF = kind === 'pdf' && !effectiveCloudRunId(sessionId, cloudRunId)
+  const raw = useSessionFileRawUrl(sessionId, localPDF ? '' : file.path, cloudRunId)
+  // The native PDF viewer needs a PDF URL outside the raw response's sandbox.
+  const pdf = useQuery({
+    queryKey: ['canvas-pdf', apiRequestRevision(), sessionId, file.path, file.version],
+    queryFn: ({ signal }) => localSessionPDFBlob(sessionId, file.path, signal),
+    enabled: localPDF,
+  })
+  const pdfUrl = useObjectUrl(localPDF ? pdf.data : undefined)
+  const src = localPDF ? pdfUrl : raw.url && `${raw.url}${raw.url.includes('?') ? '&' : '?'}v=${encodeURIComponent(file.version ?? '')}`
+  if (!src) {
+    const error = localPDF ? pdf.error : raw.error
+    return (
+      <ViewerFrame id={id} focusable={kind === 'pdf'} paper={kind === 'pdf'}>
+        <div className="canvas-viewer-empty">{error?.message ?? 'Opening…'}</div>
+      </ViewerFrame>
+    )
+  }
+  switch (kind) {
+    case 'image':
       return (
         <ViewerFrame id={id}>
-          <img className="canvas-image" src={src} crossOrigin={apiMediaCrossOrigin(src)} alt={fileName(file.path)} draggable={false} onError={retry} />
+          <img className="canvas-image" src={src} crossOrigin={apiMediaCrossOrigin(src)} alt={fileName(file.path)} draggable={false} onError={raw.renewExpired} />
         </ViewerFrame>
       )
     case 'pdf':
@@ -49,20 +86,14 @@ export function FileViewer({ id, file, data }: { id: string; file: CanvasFile; d
           <DxfViewer id={id} src={src} />
         </Suspense>
       )
-    case 'markdown':
-    case 'csv':
-    case 'html':
-      return <TextFileViewer id={id} file={file} data={data} />
-    case 'file':
-      return <ViewerFrame id={id}><div className="canvas-viewer-empty">{extension(file.path).toUpperCase() || 'File'}</div></ViewerFrame>
   }
 }
 
 function TextFileViewer({ id, file, data }: { id: string; file: CanvasFile; data: unknown }) {
-  const { sessionId, theme } = useCanvas()
+  const { sessionId, cloudRunId, theme } = useCanvas()
   const read = useQuery({
-    queryKey: [...keys.sessionFile(sessionId, file.path), file.version],
-    queryFn: () => readSessionFile(sessionId, file.path),
+    queryKey: [...keys.sessionFile(sessionId, file.path), ...(cloudRunId ? ['cloud', cloudRunId] : []), file.version],
+    queryFn: ({ signal }) => readSessionFile(sessionId, file.path, signal, cloudRunId),
     staleTime: Infinity,
   })
   const viewer = viewerFor(file.path)

@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 var ErrInvalidDevicePublicURL = errors.New("connection address must be an HTTP or HTTPS origin")

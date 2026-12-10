@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/storage"
-	devicequeries "github.com/wins/jaz/backend/internal/storage/sqlite/generated/devices"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	devicequeries "github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/devices"
 )
 
 func (s *Store) CreateDevicePairing(input storage.CreateDevicePairing) (storage.DevicePairing, error) {

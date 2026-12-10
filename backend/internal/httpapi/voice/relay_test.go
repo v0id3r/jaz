@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	voiceapi "github.com/gluonfield/jaz/backend/internal/httpapi/voice"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/voice/live"
 	"github.com/gorilla/websocket"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	voiceapi "github.com/wins/jaz/backend/internal/httpapi/voice"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/voice/live"
 )
 
 type relayFixture struct {
@@ -78,7 +78,7 @@ func newRelayFixture(t *testing.T) *relayFixture {
 	fixture.session = session.ID
 	service := live.NewService(store, func(string) (live.Credential, error) {
 		return live.Credential{}, errors.New("fixture has no OpenAI credentials")
-	})
+	}, nil)
 	if _, err := service.SaveSettings(live.Settings{Agent: "claude", Provider: "claude", Voice: "buttery"}); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestClaudeRelayUsesAuthenticatedDesktopAndIsolatesOwnedCalls(t *testing.T) 
 		t.Helper()
 		_ = connection.WriteJSON(map[string]any{"id": "start", "command": map[string]any{"type": "start", "id": "caller-chosen-id", "options": map[string]string{"sdp": "v=0\r\noffer", "context": "Raw mobile chat context", "voice": "untrusted"}}})
 		command := waitHost(t, requests, "start")
-		if command.Method != "Claude.voice" || command.Params.ID == "caller-chosen-id" || command.Params.Options.Voice != "buttery" || !strings.HasPrefix(command.Params.Options.Context, "You are Jaz,") || !strings.HasSuffix(command.Params.Options.Context, "Raw mobile chat context") {
+		if command.Method != "Claude.voice" || command.Params.ID == "caller-chosen-id" || command.Params.Options.Voice != "buttery" || !strings.HasPrefix(command.Params.Options.Context, "## Identity\n- Your name is Jaz.") || !strings.HasSuffix(command.Params.Options.Context, "Raw mobile chat context") {
 			t.Fatalf("noncanonical start reached desktop: %#v", command)
 		}
 		frame := readPhone(t, connection)

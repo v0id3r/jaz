@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 type testRuntime func(context.Context, string) error
@@ -60,6 +60,9 @@ func TestResumeInterruptedBotsAndWorkersAlongsideChats(t *testing.T) {
 		case 9:
 			session.Status = storage.StatusError
 			session.Error = "provider failure"
+		case 11:
+			session.SourceType = storage.SourceSwarmWorker
+			session.SourceID = sessions[0].ID
 		case 12:
 			session.SourceType = storage.SourceLoopRun
 		case 13:

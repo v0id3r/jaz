@@ -10,9 +10,9 @@ import (
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	"github.com/gluonfield/acp-transport/jsonrpc"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 	"github.com/google/uuid"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
 )
 
 type InteractiveAnswerValue struct {
@@ -23,7 +23,11 @@ func (m *Manager) awaitPermission(ctx context.Context, job *jobState, req acpsch
 	if ctx.Err() != nil || job.hasQueuedPromptSuccessor() {
 		return permissionCancelled()
 	}
-	if job.permissionToolCall(req.ToolCall).Kind != string(acpschema.ToolKindSwitchMode) {
+	kind := job.permissionToolCall(req.ToolCall).Kind
+	if kind == "" && job.refuseUnavailableInteraction() {
+		return permissionCancelled()
+	}
+	if kind != string(acpschema.ToolKindSwitchMode) {
 		for _, kind := range []acpschema.PermissionOptionKind{acpschema.PermissionOptionKindAllowOnce, acpschema.PermissionOptionKindAllowAlways} {
 			for _, option := range req.Options {
 				if option.Kind == kind {
@@ -151,8 +155,10 @@ func (m *Manager) AnswerInteractive(ctx context.Context, req InteractiveAnswer) 
 		return nil
 	}
 	if _, ok := permissionOption(pending.request.Options, req.OptionID); !ok {
-		m.permissionMu.Unlock()
-		return fmt.Errorf("unknown permission option: %s", req.OptionID)
+		if pending.request.VaultRequest == nil || !isVaultSavedOptionID(req.OptionID) {
+			m.permissionMu.Unlock()
+			return fmt.Errorf("unknown permission option: %s", req.OptionID)
+		}
 	}
 	delete(m.pendingPermission, req.RequestID)
 	m.permissionMu.Unlock()

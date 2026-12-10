@@ -27,7 +27,9 @@ INSERT INTO loops (
   webhook_hash,
   when_missed,
   thread,
-  keep_running
+  keep_running,
+  workspace_id,
+  space_id
 ) VALUES (
   sqlc.arg(id),
   sqlc.arg(name),
@@ -56,7 +58,9 @@ INSERT INTO loops (
   sqlc.arg(webhook_hash),
   sqlc.arg(when_missed),
   sqlc.arg(thread),
-  sqlc.arg(keep_running)
+  sqlc.arg(keep_running),
+  sqlc.arg(workspace_id),
+  sqlc.arg(space_id)
 )
 ON CONFLICT(id) DO UPDATE SET
   name = excluded.name,
@@ -64,7 +68,7 @@ ON CONFLICT(id) DO UPDATE SET
   schedule_kind = excluded.schedule_kind,
   schedule_expr = excluded.schedule_expr,
   timezone = excluded.timezone,
-  status = excluded.status,
+  status = CASE WHEN loops.status = 'deleted' THEN loops.status ELSE excluded.status END,
   runtime = excluded.runtime,
   acp_agent = excluded.acp_agent,
   reasoning_effort = excluded.reasoning_effort,
@@ -85,7 +89,9 @@ ON CONFLICT(id) DO UPDATE SET
   last_run_status = excluded.last_run_status,
   last_error = excluded.last_error,
   created_at_ms = excluded.created_at_ms,
-  updated_at_ms = excluded.updated_at_ms;
+  updated_at_ms = excluded.updated_at_ms,
+  workspace_id = excluded.workspace_id,
+  space_id = excluded.space_id;
 
 -- name: GetLoop :one
 SELECT
@@ -116,7 +122,9 @@ SELECT
   webhook_hash,
   when_missed,
   thread,
-  keep_running
+  keep_running,
+  workspace_id,
+  space_id
 FROM loops
 WHERE id = sqlc.arg(id)
 LIMIT 1;
@@ -150,9 +158,12 @@ SELECT
   webhook_hash,
   when_missed,
   thread,
-  keep_running
+  keep_running,
+  workspace_id,
+  space_id
 FROM loops
 WHERE status <> sqlc.arg(deleted_status)
+  AND (CAST(sqlc.arg(filter_workspace_id) AS TEXT) = '' OR workspace_id = sqlc.arg(filter_workspace_id))
 ORDER BY updated_at_ms DESC;
 
 -- name: ListDueLoopIDs :many
@@ -318,3 +329,8 @@ DELETE FROM loop_events
 WHERE loop_events.loop_id = sqlc.arg(loop_id)
   AND loop_events.at_ms < sqlc.arg(before_ms)
   AND loop_events.at_ms < (SELECT MAX(newest.at_ms) FROM loop_events AS newest WHERE newest.loop_id = sqlc.arg(loop_id));
+
+-- name: DeleteSpaceLoops :exec
+UPDATE loops
+SET status = 'deleted', next_run_at_ms = 0, updated_at_ms = sqlc.arg(updated_at_ms)
+WHERE space_id = sqlc.arg(space_id) AND status <> 'deleted';

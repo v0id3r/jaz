@@ -1,46 +1,41 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, LoaderCircle } from 'lucide-react'
-import { AnimatePresence, motion } from 'motion/react'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertCircle } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
-import { DitherTerrain, DitherWordmark } from '@/components/launch/DitherArt'
+import { SYSTEM_PERMISSIONS } from '@shared/systemPermissions'
+import { HorizonBelow, HorizonStatus, useHorizonUp } from '@/components/launch/Horizon'
+import { ColorThemeControls } from '@/components/settings/ColorThemeSettings'
+import { SystemPermissionRows } from '@/components/settings/SystemPermissionRows'
 import { useToast } from '@/components/ui/toast'
 import { authProviderLabel } from '@/lib/agentLabel'
-import { pluginsQuery } from '@/lib/api/plugins'
 import { completeOnboarding, onboardingQuery, onboardingStateQuery } from '@/lib/api/onboarding'
 import { cloneAgentSettings, compactKeys } from '@/lib/agentSettings'
+import { botsQuery, updateBot } from '@/lib/api/bots'
 import { prepareACPAgent, startACPAuthLogin } from '@/lib/api/settings'
 import type { ACPAgentAuth, AgentSettings, OnboardingStatus } from '@/lib/api/types'
-import { disconnectBackend, isLocalBackendUrl, useConnection } from '@/lib/connection'
+import { MAX_COLORS, isStockTheme, setColorTheme } from '@/lib/appearanceScheme'
+import { disconnectBackend, isLocalBackendUrl, useConnection, useIsCloud } from '@/lib/connection'
 import { clientRuntime } from '@/lib/clientRuntime'
 import { devPreview } from '@/lib/devPreview'
 import { useACPLoginPolling } from '@/lib/hooks/useACPLoginPolling'
 import { selectableACPAgent } from '@/lib/agentRuntimes'
 import { keys } from '@/lib/query/keys'
 import { AgentList, agentReady } from './OnboardingAgents'
+import { BotName } from './OnboardingBots'
 import { ConnectionsList } from './OnboardingConnections'
-import {
-  MemoryCard,
-  OnboardingFooter,
-  type OnboardingStep,
-  slideRise,
-} from './OnboardingParts'
-import { SystemPermissionRows } from '@/components/settings/SystemPermissionRows'
-import { hasSystemPermissions, useSystemPermissions } from '@/lib/systemPermissions'
-import { OnboardingStage } from './OnboardingStage'
-import { BotTeam } from './OnboardingBots'
-import { SETUP_STEPS, SLIDES, ThemeChoice, WelcomeStep, slideFooter } from './OnboardingSlides'
+import { wakeBot } from './OnboardingLaunch'
+import { STEPS, type SetupStep } from './OnboardingSteps'
+import { OnboardingFooter, OnboardingStage } from './OnboardingStage'
+import { OnboardingWelcome } from './OnboardingWelcome'
 
 const MEMORY_AGENT_PRIORITY = ['codex', 'claude', 'kimi', 'opencode', 'antigravity', 'grok']
 
-const STEPS = SETUP_STEPS.filter((step) => hasSystemPermissions || !SLIDES[step].permissions)
-
 // Granting Screen Recording makes macOS restart Jaz, so setup resumes on the
-// step it left.
+// step it left. A setup with no step saved has yet to begin.
 const STEP_KEY = 'jaz.onboarding.step'
 
-function savedStep(): OnboardingStep {
+function savedStep(): SetupStep | undefined {
   const value = window.localStorage.getItem(STEP_KEY)
-  return STEPS.find((step) => step === value) ?? 'welcome'
+  return STEPS.find((step) => step === value)
 }
 
 // `?onboarding` pins the gate open so the flow can be iterated in a browser
@@ -48,28 +43,32 @@ function savedStep(): OnboardingStep {
 const onboardingPreview = devPreview('onboarding') !== null
 
 export function OnboardingGate({ children }: { children: ReactNode }) {
+  const isCloud = useIsCloud()
   const [preview, setPreview] = useState(onboardingPreview)
-  const state = useQuery({ ...onboardingStateQuery, enabled: !preview })
-  const loadFull = preview || state.data?.completed === false || state.isError
+  const skipOnboarding = clientRuntime.windowKind === 'board' || isCloud || !clientRuntime.capabilities.localBackend
+  const state = useQuery({ ...onboardingStateQuery, enabled: !preview && !skipOnboarding })
+  const loadFull = !skipOnboarding && (preview || state.data?.completed === false || state.isError)
   const onboarding = useQuery({ ...onboardingQuery, enabled: loadFull })
-  // The preview pin is one-shot: finishing the flow releases it so "Launch
-  // jaz" hands over to the app exactly like a real first run.
+  // The preview pin is one-shot: finishing the flow releases it so "Launch"
+  // hands over to the app exactly like a real first run.
   const completed = !preview && (state.data?.completed === true || onboarding.data?.completed === true)
 
-  if (clientRuntime.windowKind === 'board') return <>{children}</>
+  if (skipOnboarding) return <>{children}</>
   if (completed) return <>{children}</>
-  // One shell across loading → content, so the terrain and titlebar never
-  // remount (a remount replays the boot art and reads as a blink).
+  // The launch stage's line stays up while this loads and through the
+  // welcome, then opens onto setup.
   return (
     <OnboardingShell onDisconnect={disconnectBackend}>
       {(!preview && state.isPending) || onboarding.isPending ? (
-        <LoadingBlock />
+        <HorizonStatus>Opening jaz…</HorizonStatus>
       ) : onboarding.isError ? (
-        <StatusBlock
-          icon={<AlertCircle size={16} />}
-          title="Couldn't load onboarding"
-          text={onboarding.error.message}
-        />
+        <HorizonBelow>
+          <StatusBlock
+            icon={<AlertCircle size={16} />}
+            title="Couldn't load onboarding"
+            text={onboarding.error.message}
+          />
+        </HorizonBelow>
       ) : onboarding.data ? (
         <OnboardingScreen
           status={onboarding.data}
@@ -94,26 +93,25 @@ function OnboardingScreen({
   const toast = useToast()
   const connection = useConnection()
   const remote = !isLocalBackendUrl(connection.url)
-  const [step, setStep] = useState<OnboardingStep>(savedStep)
+  const [step, setStep] = useState(savedStep)
   const [draft, setDraft] = useState(() => draftFromStatus(status))
   const [acpKeysByAgent, setACPKeysByAgent] = useState<Record<string, string>>({})
-  const [memoryEnabled, setMemoryEnabled] = useState(status.memory?.enabled ?? true)
-  const [memoryAgent, setMemoryAgent] = useState(status.memory?.agent ?? '')
+  const [botName, setBotName] = useState<string>()
+  const main = useQuery(botsQuery).data?.find((bot) => bot.main)
   const onboardingProbes = useMemo(() => status.acp.filter((probe) => selectableACPAgent(probe.agent)), [status.acp])
   const adapterPreparing = onboardingProbes.some(
     (probe) =>
-      probe.managed_adapter?.state === 'downloading' || probe.managed_tool?.state === 'downloading',
+      probe.checking === true ||
+      probe.managed_adapter?.state === 'downloading' ||
+      probe.managed_tool?.state === 'downloading',
   )
-  // Only for the connections slide's action label; shares the list's cache.
-  const plugins = useQuery(pluginsQuery)
-  const anyConnected = (plugins.data ?? []).some((plugin) => plugin.auth?.connected)
 
   useEffect(() => {
     setDraft(draftFromStatus(status))
   }, [status])
 
   useEffect(() => {
-    window.localStorage.setItem(STEP_KEY, step)
+    if (step) window.localStorage.setItem(STEP_KEY, step)
   }, [step])
 
   const { loginJobs, trackLoginJob } = useACPLoginPolling(() => {
@@ -122,27 +120,11 @@ function OnboardingScreen({
     queryClient.invalidateQueries({ queryKey: keys.acpAgents })
   })
 
-  const readyAgentNames = useMemo(
-    () =>
-      orderedMemoryAgents(
-        onboardingProbes
-          .filter((probe) => agentReady(probe, acpKeysByAgent[probe.agent] ?? ''))
-          .map((probe) => probe.agent),
-      ),
-    [onboardingProbes, acpKeysByAgent],
-  )
-  const readyAgents = useMemo(() => new Set(readyAgentNames), [readyAgentNames])
-  const canContinue = readyAgentNames.length > 0
-  const memoryReady = !memoryEnabled || memoryAgent.trim() !== ''
-  const position = STEPS.findIndex((value) => value === step)
-
-  useEffect(() => {
-    setMemoryEnabled(status.memory?.enabled ?? true)
-  }, [status.memory?.enabled])
-
-  useEffect(() => {
-    setMemoryAgent((current) => preferredMemoryAgent(current || status.memory?.agent || '', readyAgentNames))
-  }, [readyAgentNames, status.memory?.agent])
+  const readyAgents = onboardingProbes
+    .filter((probe) => agentReady(probe, acpKeysByAgent[probe.agent] ?? ''))
+    .map((probe) => probe.agent)
+  const canContinue = readyAgents.length > 0
+  const position = STEPS.findIndex((name) => name === step)
 
   useEffect(() => {
     if (!canContinue && position > STEPS.indexOf('agents')) setStep('agents')
@@ -173,121 +155,102 @@ function OnboardingScreen({
   })
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationKey: keys.onboarding,
+    onMutate: () => main && wakeBot(main.avatar, botName?.trim() || main.name),
+    mutationFn: async () => {
+      const name = botName?.trim()
+      if (main && name && name !== main.name) await updateBot(main.id, { name })
       const next = cloneAgentSettings(draft)
       for (const probe of onboardingProbes) {
         const current = next.acp[probe.agent]
         next.acp[probe.agent] = {
           ...current,
-          enabled: readyAgents.has(probe.agent),
+          enabled: readyAgents.includes(probe.agent),
         }
       }
       return completeOnboarding({
         settings: next,
         memory: {
-          enabled: memoryEnabled,
-          agent: memoryAgent.trim() || undefined,
+          enabled: true,
+          agent: memoryAgent(status.memory?.agent, readyAgents),
         },
         acp_keys: compactKeys(acpKeysByAgent),
         completed: true,
       })
     },
-    onSuccess: (saved) => {
+    onError: (_error, _variables, passage) => passage?.cancel(),
+    onSuccess: async (saved, _variables, passage) => {
+      // The app takes setup's place only once the window has closed over it.
+      await passage?.shut
       window.localStorage.removeItem(STEP_KEY)
       queryClient.setQueryData(keys.onboarding, saved)
       queryClient.setQueryData(keys.onboardingState, { completed: saved.completed })
       queryClient.invalidateQueries({ queryKey: keys.agentSettings })
       queryClient.invalidateQueries({ queryKey: keys.acpAgents })
+      queryClient.invalidateQueries({ queryKey: keys.bots })
       onFinished()
+      void passage?.arrive()
     },
   })
 
-  const next = STEPS[position + 1]
-  const slide = step === 'welcome' ? null : SLIDES[step]
-  const permissions = slide?.permissions
-  const { status: systemPermissions } = useSystemPermissions(Boolean(permissions))
-  const skippable =
-    step === 'connections' ? !anyConnected : (permissions?.every((permission) => systemPermissions?.[permission] !== 'granted') ?? false)
-  const footer = step === 'welcome' ? null : slideFooter(step, { canContinue, memoryReady, skippable })
+  const next = STEPS.at(position + 1)
 
+  if (!step) {
+    return (
+      <OnboardingWelcome
+        onStart={() => {
+          // The picker opens on three linked colours, unless a look was chosen.
+          if (isStockTheme()) setColorTheme({ colors: MAX_COLORS, harmony: 0 })
+          setStep(STEPS[0])
+        }}
+      />
+    )
+  }
   return (
-    <AnimatePresence mode="wait">
-      {!slide || !footer ? (
-        <WelcomeStep key="welcome" onStart={() => setStep(STEPS[0])} />
-      ) : (
-        <OnboardingStage
-          key="setup"
-          step={step}
-          mark={slide.mark}
-          footer={
-            <OnboardingFooter
-              step={step}
-              steps={STEPS}
-              nextLabel={footer.nextLabel}
-              nextDisabled={footer.nextDisabled}
-              busy={!next && save.isPending}
-              error={next ? undefined : save.error?.message}
-              onBack={() => setStep(STEPS[position - 1] ?? 'welcome')}
-              onNext={() => (next ? setStep(next) : save.mutate())}
-            />
-          }
-        >
-          <motion.h1
-            variants={slideRise}
-            className="mt-6 text-balance text-center text-[22px] font-semibold tracking-tight text-ink"
-          >
-            {slide.title}
-          </motion.h1>
-          <motion.p
-            variants={slideRise}
-            className="mt-2 max-w-[360px] text-center text-pretty text-[13px] leading-relaxed text-ink-2"
-          >
-            {slide.subtitle}
-          </motion.p>
-
-          <motion.div variants={slideRise} className="mt-7 w-full">
-            {step === 'appearance' ? (
-              <ThemeChoice />
-            ) : step === 'agents' ? (
-              <AgentList
-                probes={onboardingProbes}
-                remote={remote}
-                acpKeysByAgent={acpKeysByAgent}
-                loginJobs={loginJobs}
-                loginPending={login.isPending ? login.variables?.agent : undefined}
-                preparePending={prepare.isPending ? prepare.variables : undefined}
-                onPrepare={(agent) => prepare.mutate(agent)}
-                onStartLogin={(agent) => {
-                  const auth = onboardingLoginAuth(agent, draft.acp[agent]?.auth)
-                  setDraft((current) => withAgentAuth(current, agent, auth))
-                  login.mutate({ agent, auth })
-                }}
-                onAPIKeyChange={(agent, value) => setACPKeysByAgent((keys) => ({ ...keys, [agent]: value }))}
-              />
-            ) : step === 'memory' ? (
-              <MemoryCard
-                enabled={memoryEnabled}
-                agent={memoryAgent}
-                agents={readyAgentNames}
-                onEnabledChange={setMemoryEnabled}
-                onAgentChange={setMemoryAgent}
-              />
-            ) : step === 'connections' ? (
-              <ConnectionsList />
-            ) : permissions ? (
-              <>
-                <div className="divide-y divide-border rounded-[14px] bg-surface">
-                  <SystemPermissionRows permissions={permissions} />
-                </div>
-                <p className="mt-2.5 text-center text-[12px] text-ink-3">You can change these any time in Settings.</p>
-              </>
-            ) : (
-              <BotTeam />
-            )}
-          </motion.div>
-        </OnboardingStage>
-      )}
-    </AnimatePresence>
+    <OnboardingStage
+      step={step}
+      launching={save.isPending}
+      covered={Boolean(save.context)}
+      footer={
+        <OnboardingFooter
+          nextLabel={next ? 'Continue' : 'Launch'}
+          nextDisabled={step === 'agents' && !canContinue}
+          error={next ? undefined : save.error?.message}
+          onBack={position > 0 ? () => setStep(STEPS[position - 1]) : undefined}
+          onNext={() => (next ? setStep(next) : save.mutate())}
+        />
+      }
+    >
+      {step === 'appearance' ? (
+        <div className="grid grid-cols-[240px_minmax(0,1fr)] gap-7">
+          <ColorThemeControls />
+        </div>
+      ) : step === 'agents' ? (
+        <AgentList
+          probes={onboardingProbes}
+          remote={remote}
+          acpKeysByAgent={acpKeysByAgent}
+          loginJobs={loginJobs}
+          loginPending={login.isPending ? login.variables?.agent : undefined}
+          preparePending={prepare.isPending ? prepare.variables : undefined}
+          onPrepare={(agent) => prepare.mutate(agent)}
+          onStartLogin={(agent) => {
+            const auth = onboardingLoginAuth(agent, draft.acp[agent]?.auth)
+            setDraft((current) => withAgentAuth(current, agent, auth))
+            login.mutate({ agent, auth })
+          }}
+          onAPIKeyChange={(agent, value) => setACPKeysByAgent((keys) => ({ ...keys, [agent]: value }))}
+        />
+      ) : step === 'connections' ? (
+        <ConnectionsList />
+      ) : step === 'permissions' ? (
+        <div className="divide-y divide-ink/10">
+          <SystemPermissionRows permissions={SYSTEM_PERMISSIONS} quiet />
+        </div>
+      ) : main ? (
+        <BotName bot={main} name={botName} onNameChange={setBotName} />
+      ) : null}
+    </OnboardingStage>
   )
 }
 
@@ -303,31 +266,16 @@ function StatusBlock({ icon, title, text }: { icon: ReactNode; title: string; te
   )
 }
 
-function LoadingBlock() {
-  return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1, transition: { duration: 0.18 } }}
-      className="flex flex-col items-center gap-7"
-    >
-      <DitherWordmark />
-      <div className="flex items-center gap-2 text-[12px] text-ink-3">
-        <LoaderCircle size={13} className="animate-spin" />
-        Opening jaz...
-      </div>
-    </motion.div>
-  )
-}
-
 function OnboardingShell({ children, onDisconnect }: { children: ReactNode; onDisconnect?: () => void }) {
+  const staged = useHorizonUp()
+  const launching = useIsMutating({ mutationKey: keys.onboarding }) > 0
   return (
-    <div className="relative flex h-full flex-col bg-bg">
-      <DitherTerrain className="absolute inset-x-0 bottom-0" delay={0.3} />
-      {/* Always an escape back to the connect chooser, so onboarding a backend
-          you can't finish never traps the app. Right-aligned to clear the macOS
-          traffic lights. */}
-      <div className="titlebar-drag relative flex h-[52px] shrink-0 items-center justify-end px-3">
-        {onDisconnect ? (
+    <div className="relative h-full">
+      {/* An escape back to the connect chooser, so onboarding a backend you
+          can't finish never traps the app; a launch under way has the window
+          to itself. Right-aligned to clear the macOS traffic lights. */}
+      <div className={`titlebar-drag absolute inset-x-0 top-0 z-10 flex h-[52px] items-center justify-end px-3 ${staged ? 'night' : ''}`}>
+        {onDisconnect && !launching ? (
           <button
             type="button"
             onClick={onDisconnect}
@@ -337,28 +285,16 @@ function OnboardingShell({ children, onDisconnect }: { children: ReactNode; onDi
           </button>
         ) : null}
       </div>
-      <main className="relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-[52px]">
-        <div className="flex min-h-full w-full items-center justify-center py-6 md:py-10">{children}</div>
-      </main>
+      <main className="h-full">{children}</main>
     </div>
   )
 }
 
-function orderedMemoryAgents(agents: string[]): string[] {
-  const unique = Array.from(new Set(agents.filter(selectableACPAgent)))
-  const rank = new Map(MEMORY_AGENT_PRIORITY.map((agent, index) => [agent, index]))
-  return unique.sort((left, right) => {
-    const leftRank = rank.get(left) ?? Number.MAX_SAFE_INTEGER
-    const rightRank = rank.get(right) ?? Number.MAX_SAFE_INTEGER
-    if (leftRank !== rightRank) return leftRank - rightRank
-    return left.localeCompare(right)
-  })
-}
-
-function preferredMemoryAgent(current: string, agents: string[]): string {
-  const value = current.trim()
-  if (value && agents.includes(value)) return value
-  return agents[0] ?? ''
+// The agent that keeps memory: the saved one while it is connected, else the
+// first connected agent in priority order.
+function memoryAgent(saved: string | undefined, ready: string[]): string | undefined {
+  if (saved && ready.includes(saved)) return saved
+  return MEMORY_AGENT_PRIORITY.find((agent) => ready.includes(agent)) ?? [...ready].sort()[0]
 }
 
 function draftFromStatus(status: OnboardingStatus): AgentSettings {

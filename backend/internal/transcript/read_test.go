@@ -3,15 +3,14 @@ package transcript
 import (
 	"context"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/voice/live"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/voice/live"
 )
 
 func TestLoadPreservesSpeechAndKeepsVoiceDiagnosticsInStorage(t *testing.T) {
@@ -40,8 +39,12 @@ func TestLoadPreservesSpeechAndKeepsVoiceDiagnosticsInStorage(t *testing.T) {
 		t.Fatalf("voice transcript = %#v", view.Page.Events)
 	}
 	stored, err := store.LoadSessionEvents(session.ID)
-	if err != nil || len(stored) != 2 || stored[0].Type != "voice_diagnostic" || !strings.Contains(stored[0].Content, "append_ack") {
-		t.Fatalf("stored diagnostics = %#v, %v", stored, err)
+	if err != nil || len(stored) != 1 || stored[0].Type != sessionevents.TypeVoiceMessage {
+		t.Fatalf("voice diagnostics polluted session_events: %#v, %v", stored, err)
+	}
+	diagnostics, err := store.LoadVoiceDiagnostics(session.ID)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].Stage != "append_ack" {
+		t.Fatalf("stored diagnostics = %#v, %v", diagnostics, err)
 	}
 }
 
@@ -85,6 +88,10 @@ func (s *readStore) LoadTranscriptSession(context.Context, string) (storage.Sess
 
 func (s *readStore) LoadTranscriptPage(context.Context, string, storage.TranscriptPageRequest) (storage.TranscriptPage, error) {
 	return s.page, nil
+}
+
+func (s *readStore) MessageReactions(context.Context, string) (map[string][]storage.Reaction, error) {
+	return nil, nil
 }
 
 func (s *readStore) LoadTranscriptSessions(_ context.Context, parentID string, ids []string) (storage.TranscriptSessions, error) {

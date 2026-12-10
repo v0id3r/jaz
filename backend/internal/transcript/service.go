@@ -3,13 +3,14 @@ package transcript
 import (
 	"context"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Store interface {
 	storage.TranscriptPageReader
+	MessageReactions(context.Context, string) (map[string][]storage.Reaction, error)
 }
 
 type LiveReader interface {
@@ -39,15 +40,31 @@ func (s *Service) Load(ctx context.Context, ref string, request storage.Transcri
 	if err != nil {
 		return View{}, err
 	}
+	if storage.NormalizeWorkspaceID(session.WorkspaceID) != storage.LocalWorkspaceID {
+		return View{}, storage.ErrSessionNotFound
+	}
 	request.ChatOnly = session.SourceType == storage.SourceBot
 	page, err := s.store.LoadTranscriptPage(ctx, session.ID, request)
 	if err != nil {
 		return View{}, err
 	}
-	if request.BeforeMessageSeq == 0 && request.BeforeEventSeq == 0 {
+	session.Transcript = &storage.TranscriptCheckpoint{Revision: page.HistoryRevision, Head: page.ServerHead}
+	if request.BeforeSeq == 0 && request.BeforeMessageSeq == 0 && request.BeforeEventSeq == 0 {
 		clearPendingSteer(&session, page.Messages)
 	}
-	page.Events = sessionevents.CompactTranscript(storage.DisplayEvents(page.Events))
+	events := storage.DisplayEvents(page.Events)
+	if request.Limit > 0 {
+		page.Events = page.ProjectionSeed.ProjectHistory(events, request.AfterSeq == nil && request.BeforeSeq == 0 && !page.HasEarlier)
+	} else {
+		page.Events = sessionevents.CompactTranscript(events)
+	}
+	if len(page.Events) != 0 || len(page.Messages) != 0 {
+		reactions, err := s.store.MessageReactions(ctx, session.ID)
+		if err != nil {
+			return View{}, err
+		}
+		attachReactions(&page, reactions)
+	}
 	related, err := s.store.LoadTranscriptSessions(ctx, session.ID, referencedSessionIDs(page.Events, session.ID))
 	if err != nil {
 		return View{}, err

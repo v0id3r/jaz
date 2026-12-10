@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	modelprovider "github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	modelprovider "github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestSpawnConfigDefaultsWidgetSurfaceToWidgetMCPPolicy(t *testing.T) {
@@ -18,9 +18,9 @@ func TestSpawnConfigDefaultsWidgetSurfaceToWidgetMCPPolicy(t *testing.T) {
 		"fake": AgentConfig{Command: "fake"},
 	}}
 	req, _, _, err := manager.spawnConfig(SpawnRequest{
-		ACPAgent:               "fake",
-		ArtifactSurface:        " widget ",
-		SystemPromptExtensions: []string{" run context ", ""},
+		ACPAgent:              "fake",
+		ArtifactSurface:       " widget ",
+		TurnContextExtensions: []string{" run context ", ""},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -31,8 +31,8 @@ func TestSpawnConfigDefaultsWidgetSurfaceToWidgetMCPPolicy(t *testing.T) {
 	if req.MCPServerPolicy != MCPServerPolicyWidget {
 		t.Fatalf("mcp server policy = %q, want %q", req.MCPServerPolicy, MCPServerPolicyWidget)
 	}
-	if len(req.SystemPromptExtensions) != 1 || req.SystemPromptExtensions[0] != "run context" {
-		t.Fatalf("system prompt extensions = %#v", req.SystemPromptExtensions)
+	if len(req.TurnContextExtensions) != 1 || req.TurnContextExtensions[0] != "run context" {
+		t.Fatalf("system prompt extensions = %#v", req.TurnContextExtensions)
 	}
 }
 
@@ -365,7 +365,7 @@ func TestThreadsABotStartsAreItsSubtasks(t *testing.T) {
 	}, log.New(io.Discard))
 	ctx := context.Background()
 	project := t.TempDir()
-	bot, err := manager.CreateSession(ctx, SpawnRequest{ACPAgent: "fake", Slug: "scout", Model: "scout-model", ReasoningEffort: "low", Home: t.TempDir(), Workspaces: []string{project}, SourceType: storage.SourceBot})
+	bot, err := manager.CreateSession(ctx, SpawnRequest{ACPAgent: "fake", Slug: "scout", Model: "scout-model", ReasoningEffort: "low", Home: t.TempDir(), SourceType: storage.SourceBot})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,8 +388,8 @@ func TestThreadsABotStartsAreItsSubtasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if subtask.SourceType != storage.SourceBotWorker || subtask.SourceID != bot.ID || subtask.RuntimeRef.Cwd != project {
-		t.Fatalf("subtask = %+v, want bot workspace %s inherited by %s", subtask, project, bot.ID)
+	if subtask.SourceType != storage.SourceBotWorker || subtask.SourceID != bot.ID || subtask.RuntimeRef.Cwd != bot.RuntimeRef.Cwd {
+		t.Fatalf("subtask = %+v, want home %s inherited by %s", subtask, bot.RuntimeRef.Cwd, bot.ID)
 	}
 	if subtask.RuntimeRef.Agent != "fake" || subtask.Model != bot.Model || subtask.ReasoningEffort != bot.ReasoningEffort {
 		t.Fatalf("subtask runs %s/%s/%s, want the bot's fake/%s/%s", subtask.RuntimeRef.Agent, subtask.Model, subtask.ReasoningEffort, bot.Model, bot.ReasoningEffort)
@@ -429,7 +429,7 @@ func TestThreadsABotStartsAreItsSubtasks(t *testing.T) {
 		if review.SourceType != storage.SourceBotWorker || review.SourceID != bot.ID || review.ParentID != parent.ID {
 			t.Fatalf("a thread %s started = %s/%s under %s, want the bot's work under it", parent.Slug, review.SourceType, review.SourceID, review.ParentID)
 		}
-		if review.RuntimeRef.Agent != "alpha" || review.RuntimeRef.Cwd != project {
+		if review.RuntimeRef.Agent != "alpha" || review.RuntimeRef.Cwd != bot.RuntimeRef.Cwd {
 			t.Fatalf("a thread %s started runs on %s in %s, want a child thread's defaults", parent.Slug, review.RuntimeRef.Agent, review.RuntimeRef.Cwd)
 		}
 	}

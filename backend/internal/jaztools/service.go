@@ -6,26 +6,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/apps"
+	"github.com/gluonfield/jaz/backend/internal/boards"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/browsercontrol"
+	"github.com/gluonfield/jaz/backend/internal/computercontrol"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpdeferred"
+	"github.com/gluonfield/jaz/backend/internal/mcpschema"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/memoryservice"
+	"github.com/gluonfield/jaz/backend/internal/places"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessiongoal"
+	jazsettings "github.com/gluonfield/jaz/backend/internal/settings"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/threads"
+	"github.com/gluonfield/jaz/backend/internal/vault"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/browsercontrol"
-	"github.com/wins/jaz/backend/internal/computercontrol"
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/loops"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpdeferred"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/memoryservice"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessiongoal"
-	jazsettings "github.com/wins/jaz/backend/internal/settings"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/threads"
-	"github.com/wins/jaz/backend/internal/visualize"
-	"github.com/wins/jaz/backend/internal/widgets"
 )
 
 const (
@@ -58,33 +63,41 @@ func ServerConfig(url string) mcpconfig.Server {
 }
 
 type Service struct {
+	swarm            *swarmTools
 	Memory           *memoryservice.Service
 	browserSettings  storage.SettingsStorage
 	browserBackend   browsercontrol.Backend
+	vaultService     *vault.Service
+	vaultBrowser     vault.BrowserFiller
+	vaultBroker      vault.InteractionBroker
 	computerSettings storage.SettingsStorage
 	computerBackend  computercontrol.Backend
 
-	loopTools       *loops.MCPTools
-	botTools        *bots.MCPTools
-	agentTools      *acp.MCPTools
-	threadTools     *threads.Service
-	titleTools      *threads.TitleTools
-	goalTools       *sessiongoal.MCPTools
-	calendarTools   *connections.CalendarMCPTools
-	gmailTools      *connections.GmailMCPTools
-	whatsAppTools   *connections.WhatsAppMCPTools
-	telegramTools   *connections.TelegramMCPTools
-	connections     *connections.Service
-	pluginStore     *plugins.Store
-	visualizeTools  *visualize.Service
-	pluginTools     *plugins.MCPTools
-	widgetPublisher *widgets.SessionPublisher
-	sessions        sessionSource
+	loopTools      *loops.MCPTools
+	botTools       *bots.MCPTools
+	agentTools     *acp.MCPTools
+	threadTools    *threads.Service
+	titleTools     *threads.TitleTools
+	goalTools      *sessiongoal.MCPTools
+	calendarTools  *connections.CalendarMCPTools
+	gmailTools     *connections.GmailMCPTools
+	whatsAppTools  *connections.WhatsAppMCPTools
+	telegramTools  *connections.TelegramMCPTools
+	connections    *connections.Service
+	pluginStore    *plugins.Store
+	visualizeTools *visualize.Service
+	pluginTools    *plugins.MCPTools
+	mapTools       *places.MCPTools
+	boardPublisher *boards.SessionPublisher
+	appsService    *apps.Service
+	projectTools   *projects.MCPTools
+	sessions       sessionSource
 
 	url string
 
 	mu          sync.Mutex
 	thread      serverSlot
+	cloudThread serverSlot
 	widget      serverSlot
 	bot         serverSlot
 	search      serverSlot
@@ -93,12 +106,14 @@ type Service struct {
 	canvas      serverSlot
 	handlerOnce sync.Once
 	handler     http.Handler
+	responses   toolResponses
 }
 
 type toolSurface int
 
 const (
 	threadSurface toolSurface = iota
+	cloudThreadSurface
 	widgetSurface
 	botSurface
 	searchWorkerSurface
@@ -113,13 +128,17 @@ type surfaceSlot struct {
 }
 
 type serverSlot struct {
+	swarmTools    bool
 	once          sync.Once
 	server        *mcp.Server
 	memoryTools   bool
 	agentTools    bool
 	browserTools  bool
+	vaultTools    bool
 	computerTools bool
 	threadTools   bool
+	appsTools     bool
+	projectTools  bool
 }
 
 type sessionSource interface {
@@ -137,7 +156,7 @@ func New(
 	events *sessionevents.Bus,
 	sessions storage.SessionStore,
 	usage storage.UsageEventStore,
-	widgetPublisher *widgets.SessionPublisher,
+	boardPublisher *boards.SessionPublisher,
 	calendarTools *connections.CalendarMCPTools,
 	gmailTools *connections.GmailMCPTools,
 	whatsAppTools *connections.WhatsAppMCPTools,
@@ -147,20 +166,21 @@ func New(
 	visualizeTools *visualize.Service,
 ) *Service {
 	return &Service{
-		Memory:          memory,
-		calendarTools:   calendarTools,
-		gmailTools:      gmailTools,
-		whatsAppTools:   whatsAppTools,
-		telegramTools:   telegramTools,
-		connections:     connectionService,
-		pluginStore:     installed,
-		visualizeTools:  visualizeTools,
-		pluginTools:     &plugins.MCPTools{Plugins: installed, Presenter: visualizeTools},
-		goalTools:       newGoalTools(events, sessions, usage),
-		titleTools:      &threads.TitleTools{Store: sessions, Events: events},
-		widgetPublisher: widgetPublisher,
-		sessions:        sessions,
-		url:             strings.TrimSpace(urls.JazToolsMCP),
+		Memory:         memory,
+		calendarTools:  calendarTools,
+		gmailTools:     gmailTools,
+		whatsAppTools:  whatsAppTools,
+		telegramTools:  telegramTools,
+		connections:    connectionService,
+		pluginStore:    installed,
+		visualizeTools: visualizeTools,
+		pluginTools:    &plugins.MCPTools{Plugins: installed, Presenter: visualizeTools},
+		mapTools:       &places.MCPTools{Presenter: visualizeTools, Geocoder: places.NewPhoton()},
+		goalTools:      newGoalTools(events, sessions, usage),
+		titleTools:     &threads.TitleTools{Store: sessions, Events: events},
+		boardPublisher: boardPublisher,
+		sessions:       sessions,
+		url:            strings.TrimSpace(urls.JazToolsMCP),
 	}
 }
 
@@ -184,6 +204,13 @@ func (s *Service) SetBots(tools *bots.MCPTools) {
 	s.botTools = tools
 }
 
+func (s *Service) SetApps(service *apps.Service) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appsService = service
+	s.syncAppsTools()
+}
+
 func (s *Service) SetAgents(service acp.MCPService) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -205,11 +232,44 @@ func (s *Service) SetBrowser(store storage.SettingsStorage, backend browsercontr
 	s.syncBrowserTools()
 }
 
+func (s *Service) SetVault(service *vault.Service, browser vault.BrowserFiller, broker vault.InteractionBroker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.vaultService = service
+	s.vaultBrowser = browser
+	s.vaultBroker = broker
+	for _, current := range s.slots() {
+		if current.slot.server != nil && current.slot.vaultTools {
+			vault.RemoveMCPTools(current.slot.server)
+			current.slot.vaultTools = false
+		}
+	}
+	s.syncVaultTools()
+}
+
 func (s *Service) SetThreads(service *threads.Service) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.threadTools = service
 	s.syncThreadTools()
+}
+
+// SetProjects gives chats the tools that read their project's files.
+func (s *Service) SetProjects(tools *projects.MCPTools) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.projectTools = tools
+	for _, current := range s.slots() {
+		s.syncProjectToolsFor(current.slot, current.surface)
+	}
+}
+
+func (s *Service) syncProjectToolsFor(slot *serverSlot, surface toolSurface) {
+	if surface.workerOnly() || surface == widgetSurface || slot.server == nil || slot.projectTools || s.projectTools == nil {
+		return
+	}
+	s.projectTools.AddTo(slot.server)
+	slot.projectTools = true
 }
 
 func (s *Service) Server() *mcp.Server {
@@ -224,8 +284,12 @@ func (s *Service) server(surface toolSurface) *mcp.Server {
 		slot.server = server
 		s.syncAgentToolsFor(slot, surface)
 		s.syncThreadToolsFor(slot, surface)
+		s.syncSwarmTools(slot, surface)
+		s.syncAppsToolsFor(slot, surface)
+		s.syncProjectToolsFor(slot, surface)
 		s.syncMemoryToolsFor(slot, surface)
 		s.syncBrowserToolsFor(slot, surface)
+		s.syncVaultToolsFor(slot, surface)
 		s.syncComputerToolsFor(slot, surface)
 		s.mu.Unlock()
 	})
@@ -235,6 +299,7 @@ func (s *Service) server(surface toolSurface) *mcp.Server {
 func (s *Service) slots() []surfaceSlot {
 	return []surfaceSlot{
 		{surface: threadSurface, slot: &s.thread},
+		{surface: cloudThreadSurface, slot: &s.cloudThread},
 		{surface: widgetSurface, slot: &s.widget},
 		{surface: botSurface, slot: &s.bot},
 		{surface: searchWorkerSurface, slot: &s.search},
@@ -246,6 +311,8 @@ func (s *Service) slots() []surfaceSlot {
 
 func (s *Service) slot(surface toolSurface) *serverSlot {
 	switch surface {
+	case cloudThreadSurface:
+		return &s.cloudThread
 	case searchWorkerSurface:
 		return &s.search
 	case sourceWorkerSurface:
@@ -269,38 +336,46 @@ func (s *Service) newServer(surface toolSurface) *mcp.Server {
 		Title:   "Jaz Tools",
 		Version: Version,
 	}, nil)
+	server.AddReceivingMiddleware(mcpschema.GeminiParameters(nil))
 	if surface.workerOnly() {
 		return server
 	}
 	s.titleTools.AddTo(server)
-	s.loopTools.AddTo(server)
-	if s.botTools != nil {
-		s.botTools.AddTo(server)
-		if surface == botSurface {
-			s.botTools.AddBotTo(server)
+	if surface != cloudThreadSurface {
+		s.loopTools.AddTo(server)
+		if s.botTools != nil {
+			s.botTools.AddTo(server)
+			if surface == botSurface {
+				s.botTools.AddBotTo(server)
+			}
 		}
 	}
-	if (surface == threadSurface || surface == botSurface || surface == canvasSurface) && s.goalTools != nil {
+	if (surface == threadSurface || surface == cloudThreadSurface || surface == botSurface || surface == canvasSurface) && s.goalTools != nil {
 		s.goalTools.AddTo(server)
 	}
-	s.calendarTools.AddTo(server)
-	s.gmailTools.AddTo(server)
-	s.whatsAppTools.AddTo(server)
-	s.telegramTools.AddTo(server)
-	plugins.AddSearchTools(server, s.pluginStore, s.connections)
+	if surface != cloudThreadSurface {
+		s.calendarTools.AddTo(server)
+		s.gmailTools.AddTo(server)
+		s.whatsAppTools.AddTo(server)
+		s.telegramTools.AddTo(server)
+		plugins.AddSearchTools(server, s.pluginStore, s.connections)
+	}
 	switch surface {
 	case widgetSurface:
-		s.visualizeTools.AddReadMeTo(server)
-		widgets.AddMCPTools(server, s.widgetPublisher)
+		s.visualizeTools.AddGuideTo(server)
+		boards.AddMCPTools(server, s.boardPublisher)
 	case canvasSurface:
 		// A canvas thread's visuals belong on its board, not in the narrow chat
 		// beside it.
 		s.visualizeTools.AddCanvasTo(server)
 	default:
-		s.visualizeTools.AddReadMeTo(server)
-		s.visualizeTools.AddShowWidgetTo(server)
+		s.visualizeTools.AddGuideTo(server)
+		s.visualizeTools.AddShowArtifactTo(server)
 		s.visualizeTools.AddCanvasTo(server)
-		s.pluginTools.AddTo(server)
+		s.mapTools.AddTo(server)
+		if surface != cloudThreadSurface {
+			s.pluginTools.AddTo(server)
+		}
 	}
 	return server
 }
@@ -310,8 +385,10 @@ func (s *Service) Sync() {
 	defer s.mu.Unlock()
 	s.syncThreadTools()
 	s.syncAgentTools()
+	s.syncAppsTools()
 	s.syncMemoryTools()
 	s.syncBrowserTools()
+	s.syncVaultTools()
 	for _, current := range s.slots() {
 		s.syncComputerToolsFor(current.slot, current.surface)
 	}
@@ -319,19 +396,19 @@ func (s *Service) Sync() {
 
 func (s *Service) Handler() http.Handler {
 	s.handlerOnce.Do(func() {
-		s.handler = mcpdeferred.Wrap(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		s.handler = s.responses.wrap(mcpdeferred.Wrap(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 			return s.server(s.surface(r))
 		}, &mcp.StreamableHTTPOptions{
 			JSONResponse:   true,
 			SessionTimeout: 30 * time.Minute,
-		}))
+		})))
 	})
 	return s.handler
 }
 
 func (s *Service) surface(r *http.Request) toolSurface {
-	requestedSurface := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(surfaceQueryParam)))
-	switch requestedSurface {
+	requested := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(surfaceQueryParam)))
+	switch requested {
 	case memorySearchSurfaceName:
 		return searchWorkerSurface
 	case memorySourceSurfaceName:
@@ -343,22 +420,25 @@ func (s *Service) surface(r *http.Request) toolSurface {
 	case botSurfaceName:
 		return botSurface
 	}
-	if requestedSurface != "" {
+	if requested != "" {
 		return retiredWorkerSurface
 	}
-	if session, ok := s.sessionFromRequest(r); ok {
-		if sourced, found := surfaceBySourceType[session.SourceType]; found {
-			return sourced
-		}
-		if session.RuntimeRef != nil && visualize.NormalizeSurface(session.RuntimeRef.ArtifactSurface) == visualize.SurfaceCanvas {
-			return canvasSurface
-		}
-		// A bot's routine run speaks through the bot, with the bot's tools.
-		if session.SourceType == storage.SourceLoopRun && session.ParentID != "" && !s.widgetSession(r) {
-			return botSurface
-		}
+	session, _ := s.sessionFromRequest(r)
+	if sourced, found := surfaceBySourceType[session.SourceType]; found {
+		return sourced
 	}
-	if s.widgetSession(r) {
+	if session.RuntimeRef != nil && visualize.NormalizeSurface(session.RuntimeRef.ArtifactSurface) == visualize.SurfaceCanvas {
+		return canvasSurface
+	}
+	widget := s.isWidgetSession(session.ID)
+	// A bot's routine run speaks through the bot, with the bot's tools.
+	if session.SourceType == storage.SourceLoopRun && session.ParentID != "" && !widget {
+		return botSurface
+	}
+	if session.WorkspaceID != "" && session.WorkspaceID != storage.LocalWorkspaceID {
+		return cloudThreadSurface
+	}
+	if widget {
 		return widgetSurface
 	}
 	return threadSurface
@@ -375,11 +455,8 @@ var surfaceBySourceType = map[string]toolSurface{
 	storage.LegacySourceBrowserTask: retiredWorkerSurface,
 }
 
-func (s *Service) widgetSession(r *http.Request) bool {
-	session, ok := s.sessionFromRequest(r)
-	return ok &&
-		s.widgetPublisher != nil &&
-		s.widgetPublisher.WidgetSurfaceForSession(session.ID)
+func (s *Service) isWidgetSession(id string) bool {
+	return id != "" && s.boardPublisher != nil && s.boardPublisher.WidgetSurfaceForSession(id)
 }
 
 func (s *Service) sessionFromRequest(r *http.Request) (storage.Session, bool) {
@@ -412,10 +489,30 @@ func (s *Service) syncBrowserTools() {
 	}
 }
 
+func (s *Service) syncVaultTools() {
+	for _, current := range s.slots() {
+		s.syncVaultToolsFor(current.slot, current.surface)
+	}
+}
+
 func (s *Service) syncThreadTools() {
 	s.syncThreadToolsFor(&s.thread, threadSurface)
+	s.syncThreadToolsFor(&s.cloudThread, cloudThreadSurface)
 	s.syncThreadToolsFor(&s.widget, widgetSurface)
 	s.syncThreadToolsFor(&s.canvas, canvasSurface)
+}
+
+func (s *Service) syncAppsTools() {
+	s.syncAppsToolsFor(&s.thread, threadSurface)
+	s.syncAppsToolsFor(&s.bot, botSurface)
+}
+
+func (s *Service) syncAppsToolsFor(slot *serverSlot, surface toolSurface) {
+	if (surface != threadSurface && surface != botSurface) || slot.server == nil || slot.appsTools || s.appsService == nil {
+		return
+	}
+	apps.AddMCPTools(slot.server, s.appsService, s.sessions)
+	slot.appsTools = true
 }
 
 func (s *Service) syncAgentToolsFor(slot *serverSlot, surface toolSurface) {
@@ -435,7 +532,7 @@ func (s *Service) syncThreadToolsFor(slot *serverSlot, surface toolSurface) {
 }
 
 func (s *Service) syncMemoryToolsFor(slot *serverSlot, surface toolSurface) {
-	if slot.server == nil || surface == retiredWorkerSurface {
+	if slot.server == nil || surface == retiredWorkerSurface || surface == cloudThreadSurface {
 		return
 	}
 	if s.Memory.MCPToolsEnabled() {
@@ -465,6 +562,16 @@ func (s *Service) syncBrowserToolsFor(slot *serverSlot, surface toolSurface) {
 	if slot.browserTools {
 		browsercontrol.RemoveMCPTools(slot.server)
 		slot.browserTools = false
+	}
+}
+
+func (s *Service) syncVaultToolsFor(slot *serverSlot, surface toolSurface) {
+	if surface.workerOnly() || surface == cloudThreadSurface || slot.server == nil || s.vaultService == nil {
+		return
+	}
+	if !slot.vaultTools {
+		vault.AddMCPTools(slot.server, s.vaultService, s.vaultBrowser, s.vaultBroker)
+		slot.vaultTools = true
 	}
 }
 

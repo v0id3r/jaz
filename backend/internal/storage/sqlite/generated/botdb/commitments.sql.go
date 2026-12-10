@@ -11,26 +11,10 @@ import (
 	"strings"
 )
 
-const askCommitment = `-- name: AskCommitment :exec
-UPDATE bot_commitments SET status = 'waiting_for_user', question_seq = ?1, reply_seq = 0, check_at_ms = 0
-WHERE id = ?2 AND bot_id = ?3 AND status IN ('pending', 'in_progress', 'waiting_for_user')
-`
-
-type AskCommitmentParams struct {
-	QuestionSeq int64  `json:"question_seq"`
-	ID          int64  `json:"id"`
-	BotID       string `json:"bot_id"`
-}
-
-func (q *Queries) AskCommitment(ctx context.Context, arg AskCommitmentParams) error {
-	_, err := q.db.ExecContext(ctx, askCommitment, arg.QuestionSeq, arg.ID, arg.BotID)
-	return err
-}
-
-const closeCommitment = `-- name: CloseCommitment :execrows
+const closeCommitment = `-- name: CloseCommitment :exec
 UPDATE bot_commitments
 SET status = ?1, note = COALESCE(?2, note), closed_at_ms = ?3
-WHERE id = ?4 AND (status IN ('pending', 'in_progress', 'waiting_for_user') OR (status = 'stopped' AND ?1 = 'cancelled'))
+WHERE id = ?4
 `
 
 type CloseCommitmentParams struct {
@@ -40,17 +24,51 @@ type CloseCommitmentParams struct {
 	ID         int64          `json:"id"`
 }
 
-func (q *Queries) CloseCommitment(ctx context.Context, arg CloseCommitmentParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, closeCommitment,
+func (q *Queries) CloseCommitment(ctx context.Context, arg CloseCommitmentParams) error {
+	_, err := q.db.ExecContext(ctx, closeCommitment,
 		arg.Status,
 		arg.Note,
 		arg.ClosedAtMs,
 		arg.ID,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+	return err
+}
+
+const commitmentActivity = `-- name: CommitmentActivity :one
+SELECT c.bot_id, c.status,
+  CAST(COALESCE(MAX(w.state = 'working'), 0) AS INTEGER) AS running_or_queued,
+  CAST(COALESCE(MAX(t.status IN ('running', 'interrupted') OR t.background_work <> 0), 0) AS INTEGER) AS live_worker,
+  CAST(EXISTS (
+    SELECT 1 FROM threads b
+    JOIN json_each(COALESCE(json_extract(NULLIF(b.turn, ''), '$.output.done'), '[]')) d
+    WHERE b.id = c.bot_id AND d.value = c.id
+  ) AS INTEGER) AS staged_delivery
+FROM bot_commitments c
+LEFT JOIN bot_commitment_thread_states w ON w.commitment_id = c.id
+LEFT JOIN threads t ON t.id = w.thread_id
+WHERE c.id = ?1
+GROUP BY c.id
+`
+
+type CommitmentActivityRow struct {
+	BotID           string `json:"bot_id"`
+	Status          string `json:"status"`
+	RunningOrQueued int64  `json:"running_or_queued"`
+	LiveWorker      int64  `json:"live_worker"`
+	StagedDelivery  int64  `json:"staged_delivery"`
+}
+
+func (q *Queries) CommitmentActivity(ctx context.Context, id int64) (CommitmentActivityRow, error) {
+	row := q.db.QueryRowContext(ctx, commitmentActivity, id)
+	var i CommitmentActivityRow
+	err := row.Scan(
+		&i.BotID,
+		&i.Status,
+		&i.RunningOrQueued,
+		&i.LiveWorker,
+		&i.StagedDelivery,
+	)
+	return i, err
 }
 
 const commitmentDependencyCycle = `-- name: CommitmentDependencyCycle :one
@@ -74,35 +92,45 @@ func (q *Queries) CommitmentDependencyCycle(ctx context.Context, arg CommitmentD
 	return exists, err
 }
 
-const commitmentLive = `-- name: CommitmentLive :one
-SELECT EXISTS (
-  SELECT 1 FROM bot_commitment_workers w JOIN threads t ON t.id = w.thread_id
-  WHERE w.commitment_id = ?1 AND (t.status IN ('running', 'interrupted') OR t.background_work <> 0)
-)
+const commitmentStart = `-- name: CommitmentStart :many
+SELECT c.status, CAST(COALESCE(p.status, '') AS TEXT) AS prerequisite_status
+FROM bot_commitments c
+LEFT JOIN bot_commitment_dependencies d ON d.commitment_id = c.id
+LEFT JOIN bot_commitments p ON p.id = d.prerequisite_id
+WHERE c.id = ?1 AND c.bot_id = ?2
 `
 
-func (q *Queries) CommitmentLive(ctx context.Context, id int64) (bool, error) {
-	row := q.db.QueryRowContext(ctx, commitmentLive, id)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+type CommitmentStartParams struct {
+	ID    int64  `json:"id"`
+	BotID string `json:"bot_id"`
 }
 
-const commitmentStaged = `-- name: CommitmentStaged :one
-SELECT EXISTS (
-  SELECT 1 FROM bot_commitments c
-  JOIN threads t ON t.id = c.bot_id
-  JOIN json_each(COALESCE(json_extract(NULLIF(t.turn, ''), '$.output.done'), '[]')) d
-  WHERE c.id = ?1 AND d.value = c.id
-)
-`
+type CommitmentStartRow struct {
+	Status             string `json:"status"`
+	PrerequisiteStatus string `json:"prerequisite_status"`
+}
 
-// A running turn of its bot holds an answer that delivers it.
-func (q *Queries) CommitmentStaged(ctx context.Context, id int64) (bool, error) {
-	row := q.db.QueryRowContext(ctx, commitmentStaged, id)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+func (q *Queries) CommitmentStart(ctx context.Context, arg CommitmentStartParams) ([]CommitmentStartRow, error) {
+	rows, err := q.db.QueryContext(ctx, commitmentStart, arg.ID, arg.BotID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CommitmentStartRow{}
+	for rows.Next() {
+		var i CommitmentStartRow
+		if err := rows.Scan(&i.Status, &i.PrerequisiteStatus); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const commitmentWorkerIDs = `-- name: CommitmentWorkerIDs :many
@@ -130,19 +158,6 @@ func (q *Queries) CommitmentWorkerIDs(ctx context.Context, commitmentID int64) (
 		return nil, err
 	}
 	return items, nil
-}
-
-const commitmentWorking = `-- name: CommitmentWorking :one
-SELECT EXISTS (
-  SELECT 1 FROM bot_commitment_thread_states WHERE commitment_id = ?1 AND state = 'working'
-)
-`
-
-func (q *Queries) CommitmentWorking(ctx context.Context, id int64) (bool, error) {
-	row := q.db.QueryRowContext(ctx, commitmentWorking, id)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
 }
 
 const deleteCommitmentDependencies = `-- name: DeleteCommitmentDependencies :exec
@@ -205,29 +220,9 @@ func (q *Queries) GetCommitment(ctx context.Context, id int64) (BotCommitment, e
 	return i, err
 }
 
-const hasOwedTasks = `-- name: HasOwedTasks :one
-SELECT EXISTS (
-  SELECT 1 FROM bot_commitments c JOIN bot_commitment_progress p ON p.commitment_id = c.id
-  WHERE c.bot_id = ?1 AND c.status IN ('pending', 'in_progress')
-    AND NOT p.moving AND NOT p.blocked AND c.check_at_ms <= ?2
-)
-`
-
-type HasOwedTasksParams struct {
-	BotID string `json:"bot_id"`
-	NowMs int64  `json:"now_ms"`
-}
-
-func (q *Queries) HasOwedTasks(ctx context.Context, arg HasOwedTasksParams) (bool, error) {
-	row := q.db.QueryRowContext(ctx, hasOwedTasks, arg.BotID, arg.NowMs)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
-}
-
 const insertCommitment = `-- name: InsertCommitment :one
 INSERT INTO bot_commitments (bot_id, requester, name, request, note, status, opened_at_ms, opened_turn_ms)
-VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 RETURNING id
 `
 
@@ -237,6 +232,7 @@ type InsertCommitmentParams struct {
 	Name         string `json:"name"`
 	Request      string `json:"request"`
 	Note         string `json:"note"`
+	Status       string `json:"status"`
 	OpenedAtMs   int64  `json:"opened_at_ms"`
 	OpenedTurnMs int64  `json:"opened_turn_ms"`
 }
@@ -248,6 +244,7 @@ func (q *Queries) InsertCommitment(ctx context.Context, arg InsertCommitmentPara
 		arg.Name,
 		arg.Request,
 		arg.Note,
+		arg.Status,
 		arg.OpenedAtMs,
 		arg.OpenedTurnMs,
 	)
@@ -279,11 +276,7 @@ const linkCommitmentThread = `-- name: LinkCommitmentThread :execrows
 INSERT INTO bot_commitment_threads (thread_id, commitment_id)
 SELECT t.id, c.id FROM bot_commitments c
 JOIN threads t ON t.id = ?1 AND t.source_type = 'bot_worker' AND t.source_id = c.bot_id
-WHERE c.id = ?2 AND c.bot_id = ?3 AND c.status IN ('pending', 'in_progress')
-  AND NOT EXISTS (
-    SELECT 1 FROM bot_commitment_dependencies d JOIN bot_commitments p ON p.id = d.prerequisite_id
-    WHERE d.commitment_id = c.id AND p.status IN ('pending', 'in_progress', 'waiting_for_user', 'stopped')
-  )
+WHERE c.id = ?2 AND c.bot_id = ?3
 ON CONFLICT (commitment_id, thread_id) DO UPDATE SET id = id
 `
 
@@ -293,7 +286,6 @@ type LinkCommitmentThreadParams struct {
 	BotID        string `json:"bot_id"`
 }
 
-// A thread the bot started serves its open task, whether new or continued.
 func (q *Queries) LinkCommitmentThread(ctx context.Context, arg LinkCommitmentThreadParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, linkCommitmentThread, arg.ThreadID, arg.CommitmentID, arg.BotID)
 	if err != nil {
@@ -392,10 +384,8 @@ func (q *Queries) ListCommitmentDependencies(ctx context.Context, ids []int64) (
 }
 
 const listCommitmentMotion = `-- name: ListCommitmentMotion :many
-SELECT c.id, CAST(p.moving AS INTEGER) AS moving, CAST(p.blocked AS INTEGER) AS blocked,
-  CAST(c.status IN ('pending', 'in_progress') AND NOT p.moving AND NOT p.blocked AND c.wake_attempts > 0 AS INTEGER) AS stalled
-FROM bot_commitments c
-JOIN bot_commitment_progress p ON p.commitment_id = c.id
+SELECT c.id, CAST(p.moving AS INTEGER) AS moving, CAST(p.blocked AS INTEGER) AS blocked
+FROM bot_commitments c JOIN bot_commitment_progress p ON p.commitment_id = c.id
 WHERE c.id IN (/*SLICE:ids*/?)
 `
 
@@ -403,7 +393,6 @@ type ListCommitmentMotionRow struct {
 	ID      int64 `json:"id"`
 	Moving  int64 `json:"moving"`
 	Blocked int64 `json:"blocked"`
-	Stalled int64 `json:"stalled"`
 }
 
 func (q *Queries) ListCommitmentMotion(ctx context.Context, ids []int64) ([]ListCommitmentMotionRow, error) {
@@ -425,12 +414,7 @@ func (q *Queries) ListCommitmentMotion(ctx context.Context, ids []int64) ([]List
 	items := []ListCommitmentMotionRow{}
 	for rows.Next() {
 		var i ListCommitmentMotionRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.Moving,
-			&i.Blocked,
-			&i.Stalled,
-		); err != nil {
+		if err := rows.Scan(&i.ID, &i.Moving, &i.Blocked); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -545,18 +529,39 @@ func (q *Queries) ListCommitmentQuestions(ctx context.Context, ids []int64) ([]L
 }
 
 const listCommitmentThreads = `-- name: ListCommitmentThreads :many
-SELECT s.commitment_id, s.thread_id, s.slug, s.title, s.state FROM bot_commitment_thread_states s
-JOIN bot_commitment_threads l ON l.id = s.linked AND l.thread_id = s.thread_id
+SELECT
+  s.commitment_id,
+  s.thread_id,
+  s.slug,
+  s.title,
+  s.state,
+  CAST(COALESCE(t.parent_id, '') AS TEXT) AS parent_id,
+  t.status,
+  t.updated_at_ms,
+  t.last_completed_at_ms
+FROM bot_commitment_thread_states s
+JOIN threads t ON t.id = s.thread_id
+LEFT JOIN bot_commitment_threads l
+  ON l.commitment_id = s.commitment_id AND l.thread_id = s.thread_id
 WHERE s.commitment_id IN (/*SLICE:ids*/?)
-ORDER BY s.linked
+GROUP BY s.commitment_id, s.thread_id
+ORDER BY
+  MIN(s.linked),
+  CASE WHEN l.id = MIN(s.linked) THEN 0 ELSE 1 END,
+  t.created_at_ms,
+  s.thread_id
 `
 
 type ListCommitmentThreadsRow struct {
-	CommitmentID int64          `json:"commitment_id"`
-	ThreadID     string         `json:"thread_id"`
-	Slug         string         `json:"slug"`
-	Title        sql.NullString `json:"title"`
-	State        string         `json:"state"`
+	CommitmentID      int64          `json:"commitment_id"`
+	ThreadID          string         `json:"thread_id"`
+	Slug              string         `json:"slug"`
+	Title             sql.NullString `json:"title"`
+	State             string         `json:"state"`
+	ParentID          string         `json:"parent_id"`
+	Status            string         `json:"status"`
+	UpdatedAtMs       int64          `json:"updated_at_ms"`
+	LastCompletedAtMs int64          `json:"last_completed_at_ms"`
 }
 
 func (q *Queries) ListCommitmentThreads(ctx context.Context, ids []int64) ([]ListCommitmentThreadsRow, error) {
@@ -584,6 +589,70 @@ func (q *Queries) ListCommitmentThreads(ctx context.Context, ids []int64) ([]Lis
 			&i.Slug,
 			&i.Title,
 			&i.State,
+			&i.ParentID,
+			&i.Status,
+			&i.UpdatedAtMs,
+			&i.LastCompletedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCommitmentWatches = `-- name: ListCommitmentWatches :many
+SELECT c.id, c.bot_id, c.status, c.check_at_ms, c.wake_at_ms, c.wake_attempts, c.wake_progress,
+  CAST(p.progress AS TEXT) AS progress, CAST(p.moving AS INTEGER) AS moving, CAST(p.blocked AS INTEGER) AS blocked,
+  CAST(b.archived = 0 AND b.background_work = 0 AND b.status IN ('idle', 'error') AND b.turn = ''
+    AND json_array_length(COALESCE(NULLIF(b.queued_messages, ''), '[]')) = 0 AS INTEGER) AS bot_ready
+FROM bot_commitments c JOIN bot_commitment_progress p ON p.commitment_id = c.id
+JOIN threads b ON b.id = c.bot_id
+WHERE c.bot_id = ?1 OR CAST(?1 AS TEXT) IS NULL
+ORDER BY c.id
+`
+
+type ListCommitmentWatchesRow struct {
+	ID           int64  `json:"id"`
+	BotID        string `json:"bot_id"`
+	Status       string `json:"status"`
+	CheckAtMs    int64  `json:"check_at_ms"`
+	WakeAtMs     int64  `json:"wake_at_ms"`
+	WakeAttempts int64  `json:"wake_attempts"`
+	WakeProgress string `json:"wake_progress"`
+	Progress     string `json:"progress"`
+	Moving       int64  `json:"moving"`
+	Blocked      int64  `json:"blocked"`
+	BotReady     int64  `json:"bot_ready"`
+}
+
+func (q *Queries) ListCommitmentWatches(ctx context.Context, botID sql.NullString) ([]ListCommitmentWatchesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listCommitmentWatches, botID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListCommitmentWatchesRow{}
+	for rows.Next() {
+		var i ListCommitmentWatchesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.BotID,
+			&i.Status,
+			&i.CheckAtMs,
+			&i.WakeAtMs,
+			&i.WakeAttempts,
+			&i.WakeProgress,
+			&i.Progress,
+			&i.Moving,
+			&i.Blocked,
+			&i.BotReady,
 		); err != nil {
 			return nil, err
 		}
@@ -642,35 +711,6 @@ func (q *Queries) ListOpenCommitments(ctx context.Context, botID string) ([]BotC
 	return items, nil
 }
 
-const listWatchBots = `-- name: ListWatchBots :many
-SELECT DISTINCT bot_id FROM bot_commitment_watch
-WHERE check_at_ms <= CAST(?1 AS INTEGER)
-  AND (wake_at_ms <= CAST(?1 AS INTEGER) OR wake_progress <> progress)
-`
-
-func (q *Queries) ListWatchBots(ctx context.Context, nowMs int64) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listWatchBots, nowMs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var bot_id string
-		if err := rows.Scan(&bot_id); err != nil {
-			return nil, err
-		}
-		items = append(items, bot_id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const openedTask = `-- name: OpenedTask :one
 SELECT EXISTS (
   SELECT 1 FROM bot_commitments WHERE bot_id = ?1 AND opened_turn_ms = ?2
@@ -691,25 +731,53 @@ func (q *Queries) OpenedTask(ctx context.Context, arg OpenedTaskParams) (bool, e
 
 const recordTaskReply = `-- name: RecordTaskReply :exec
 UPDATE bot_commitments SET reply_seq = ?1
-WHERE bot_id = ?2 AND status = 'waiting_for_user'
+WHERE bot_id = ?2 AND status = ?3
 `
 
 type RecordTaskReplyParams struct {
 	ReplySeq int64  `json:"reply_seq"`
 	BotID    string `json:"bot_id"`
+	Status   string `json:"status"`
 }
 
 func (q *Queries) RecordTaskReply(ctx context.Context, arg RecordTaskReplyParams) error {
-	_, err := q.db.ExecContext(ctx, recordTaskReply, arg.ReplySeq, arg.BotID)
+	_, err := q.db.ExecContext(ctx, recordTaskReply, arg.ReplySeq, arg.BotID, arg.Status)
+	return err
+}
+
+const setCommitmentRetry = `-- name: SetCommitmentRetry :exec
+UPDATE bot_commitments SET wake_progress = ?1, wake_at_ms = ?2, wake_attempts = ?3
+WHERE id = ?4
+`
+
+type SetCommitmentRetryParams struct {
+	Progress string `json:"progress"`
+	AtMs     int64  `json:"at_ms"`
+	Attempts int64  `json:"attempts"`
+	ID       int64  `json:"id"`
+}
+
+func (q *Queries) SetCommitmentRetry(ctx context.Context, arg SetCommitmentRetryParams) error {
+	_, err := q.db.ExecContext(ctx, setCommitmentRetry,
+		arg.Progress,
+		arg.AtMs,
+		arg.Attempts,
+		arg.ID,
+	)
 	return err
 }
 
 const startCommitment = `-- name: StartCommitment :exec
-UPDATE bot_commitments SET status = 'in_progress' WHERE id = ?
+UPDATE bot_commitments SET status = ?1 WHERE id = ?2
 `
 
-func (q *Queries) StartCommitment(ctx context.Context, id int64) error {
-	_, err := q.db.ExecContext(ctx, startCommitment, id)
+type StartCommitmentParams struct {
+	Status string `json:"status"`
+	ID     int64  `json:"id"`
+}
+
+func (q *Queries) StartCommitment(ctx context.Context, arg StartCommitmentParams) error {
+	_, err := q.db.ExecContext(ctx, startCommitment, arg.Status, arg.ID)
 	return err
 }
 
@@ -728,114 +796,43 @@ func (q *Queries) StoppedTaskOwner(ctx context.Context, threadID string) (bool, 
 	return exists, err
 }
 
-const transitionCommitment = `-- name: TransitionCommitment :execrows
-UPDATE bot_commitments SET status = ?1, note = ?2,
-  question_seq = 0, reply_seq = 0, check_at_ms = 0, wake_at_ms = 0, wake_attempts = 0, wake_progress = ''
-WHERE id = ?3 AND bot_id = ?4
-  AND ((?1 = 'stopped' AND status IN ('pending', 'in_progress', 'waiting_for_user'))
-    OR (?1 = 'pending' AND status = 'stopped'))
-`
-
-type TransitionCommitmentParams struct {
-	Status string `json:"status"`
-	Note   string `json:"note"`
-	ID     int64  `json:"id"`
-	BotID  string `json:"bot_id"`
-}
-
-func (q *Queries) TransitionCommitment(ctx context.Context, arg TransitionCommitmentParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, transitionCommitment,
-		arg.Status,
-		arg.Note,
-		arg.ID,
-		arg.BotID,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-const updateCommitment = `-- name: UpdateCommitment :execrows
+const updateCommitment = `-- name: UpdateCommitment :exec
 UPDATE bot_commitments
-SET name = coalesce(?1, name), request = coalesce(?2, request), note = coalesce(?3, note), status = coalesce(?4, status),
-  wake_at_ms = CASE WHEN status = 'waiting_for_user' AND ?4 IS NOT NULL AND ?4 <> 'waiting_for_user' THEN 0 ELSE wake_at_ms END,
-  wake_attempts = CASE WHEN status = 'waiting_for_user' AND ?4 IS NOT NULL AND ?4 <> 'waiting_for_user' THEN 0 ELSE wake_attempts END,
-  check_at_ms = coalesce(?5, check_at_ms),
-  reply_seq = CASE WHEN ?4 IS NULL OR ?4 = 'waiting_for_user' THEN reply_seq ELSE 0 END,
-  question_seq = CASE WHEN ?4 IS NULL OR ?4 = 'waiting_for_user' THEN question_seq ELSE 0 END
-WHERE id = ?6 AND bot_id = ?7 AND status IN ('pending', 'in_progress', 'waiting_for_user')
-  AND (status <> 'waiting_for_user' OR ?4 IS NULL OR ?4 = 'waiting_for_user'
-       OR (question_seq = ?8 AND reply_seq > 0))
-  AND (?4 IS NOT 'waiting_for_user' OR (status = 'waiting_for_user' AND question_seq = ?8))
+SET name = coalesce(?1, name), request = coalesce(?2, request), note = coalesce(?3, note),
+  status = ?4, question_seq = ?5, reply_seq = ?6, check_at_ms = ?7,
+  wake_progress = ?8, wake_attempts = ?9, wake_at_ms = ?10
+WHERE id = ?11 AND bot_id = ?12
 `
 
 type UpdateCommitmentParams struct {
-	Name        sql.NullString `json:"name"`
-	Request     sql.NullString `json:"request"`
-	Note        sql.NullString `json:"note"`
-	Status      sql.NullString `json:"status"`
-	CheckAtMs   sql.NullInt64  `json:"check_at_ms"`
-	ID          int64          `json:"id"`
-	BotID       string         `json:"bot_id"`
-	QuestionSeq int64          `json:"question_seq"`
+	Name         sql.NullString `json:"name"`
+	Request      sql.NullString `json:"request"`
+	Note         sql.NullString `json:"note"`
+	Status       string         `json:"status"`
+	QuestionSeq  int64          `json:"question_seq"`
+	ReplySeq     int64          `json:"reply_seq"`
+	CheckAtMs    int64          `json:"check_at_ms"`
+	WakeProgress string         `json:"wake_progress"`
+	WakeAttempts int64          `json:"wake_attempts"`
+	WakeAtMs     int64          `json:"wake_at_ms"`
+	ID           int64          `json:"id"`
+	BotID        string         `json:"bot_id"`
 }
 
-func (q *Queries) UpdateCommitment(ctx context.Context, arg UpdateCommitmentParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, updateCommitment,
+func (q *Queries) UpdateCommitment(ctx context.Context, arg UpdateCommitmentParams) error {
+	_, err := q.db.ExecContext(ctx, updateCommitment,
 		arg.Name,
 		arg.Request,
 		arg.Note,
 		arg.Status,
+		arg.QuestionSeq,
+		arg.ReplySeq,
 		arg.CheckAtMs,
+		arg.WakeProgress,
+		arg.WakeAttempts,
+		arg.WakeAtMs,
 		arg.ID,
 		arg.BotID,
-		arg.QuestionSeq,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-const wakeStalled = `-- name: WakeStalled :many
-UPDATE bot_commitments
-SET wake_progress = (SELECT progress FROM bot_commitment_progress WHERE commitment_id = bot_commitments.id),
-  wake_at_ms = CAST(?1 AS INTEGER) + CASE WHEN bot_commitments.wake_progress = (SELECT progress FROM bot_commitment_progress WHERE commitment_id = bot_commitments.id)
-    THEN min(300000, 30000 << bot_commitments.wake_attempts) ELSE 30000 END,
-  wake_attempts = CASE WHEN bot_commitments.wake_progress = (SELECT progress FROM bot_commitment_progress WHERE commitment_id = bot_commitments.id)
-    THEN min(4, bot_commitments.wake_attempts + 1) ELSE 1 END
-WHERE id IN (
-  SELECT w.id FROM bot_commitment_watch w
-  WHERE w.bot_id = ?2 AND w.check_at_ms <= CAST(?1 AS INTEGER) AND (w.wake_at_ms <= CAST(?1 AS INTEGER) OR w.wake_progress <> w.progress)
-)
-RETURNING id
-`
-
-type WakeStalledParams struct {
-	NowMs int64  `json:"now_ms"`
-	BotID string `json:"bot_id"`
-}
-
-func (q *Queries) WakeStalled(ctx context.Context, arg WakeStalledParams) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, wakeStalled, arg.NowMs, arg.BotID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []int64{}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		items = append(items, id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return err
 }

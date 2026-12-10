@@ -22,7 +22,7 @@ import (
 	"github.com/charmbracelet/log"
 	"github.com/creack/pty"
 
-	"github.com/wins/jaz/backend/internal/mesh"
+	"github.com/gluonfield/jaz/backend/internal/mesh"
 )
 
 // ServeRunner is `jaz runner`: it accepts process launches from Jaz on a unix

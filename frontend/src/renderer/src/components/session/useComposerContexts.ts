@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { notifyComposerDraft, subscribeComposerDraft } from '@/components/session/composerDraftChanges'
 import type { Attachment } from '@/lib/api/types'
 import { browserAnnotationFromUnknown, normalizeBrowserAnnotation } from '@/lib/messageContext'
-import type { BrowserAnnotation, ComposerContext } from '@/lib/sendMessage'
+import type { BrowserAnnotation, ComposerContext, ReplyTarget } from '@/lib/sendMessage'
 import type { ComposerDraftStorage } from './useComposerDraft'
 
 function contextStore(kind: ComposerDraftStorage): Storage {
@@ -23,6 +23,10 @@ function storedContext(value: unknown): ComposerContext | null {
   const id = typeof raw.id === 'string' ? raw.id : ''
   const type = typeof raw.type === 'string' ? raw.type : ''
   if (!id) return null
+  if (type === 'reply') {
+    const { role, text } = raw
+    return typeof text === 'string' && (role === 'user' || role === 'assistant') ? { id, type, role, text } : null
+  }
   if (type === 'selection') {
     const text = typeof raw.text === 'string' ? raw.text.trim() : ''
     if (!text) return null
@@ -100,6 +104,7 @@ function persistedContext(context: ComposerContext): ComposerContext | null {
     return { id: context.id, type: 'selection', text, comment: context.comment?.trim() || undefined }
   }
   if (context.type === 'canvas' || context.type === 'app') return null
+  if (context.type === 'reply') return context
   const annotation = normalizeBrowserAnnotation(context.browser_annotation)
   if (!annotation) return null
   const screenshotAttachmentID =
@@ -114,47 +119,53 @@ function persistedContext(context: ComposerContext): ComposerContext | null {
   }
 }
 
+function supportedContexts(items: ComposerContext[], allowReply: boolean) {
+  return allowReply || !items.some((item) => item.type === 'reply')
+    ? items
+    : items.filter((item) => item.type !== 'reply')
+}
+
 export function useComposerContexts({
   storageKey,
   storage,
-  disabled,
+  allowReply,
 }: {
   storageKey?: string
   storage: ComposerDraftStorage
-  disabled?: boolean
+  allowReply: boolean
 }) {
-  const [contexts, setContexts] = useState<ComposerContext[]>(() => readContexts(storageKey, storage))
+  const [contexts, setContexts] = useState(() => supportedContexts(readContexts(storageKey, storage), allowReply))
   const contextsRef = useRef(contexts)
+  const updateContexts = useCallback((next: ComposerContext[]) => {
+    const items = supportedContexts(next, allowReply)
+    contextsRef.current = items
+    setContexts(items)
+    return items
+  }, [allowReply])
 
   useLayoutEffect(() => {
-    const next = readContexts(storageKey, storage)
-    contextsRef.current = next
-    setContexts(next)
+    updateContexts(readContexts(storageKey, storage))
     return subscribeComposerDraft(storage, storageKey, (change) => {
       if (change.field === 'contexts' && contextsRef.current !== change.value) {
-        contextsRef.current = change.value
-        setContexts(change.value)
+        updateContexts(change.value)
       }
     })
-  }, [storage, storageKey])
+  }, [storage, storageKey, updateContexts])
 
   const commitContexts = useCallback((next: ComposerContext[]) => {
-    contextsRef.current = next
-    setContexts(next)
-    writeContexts(storageKey, storage, next)
-  }, [storage, storageKey])
+    writeContexts(storageKey, storage, updateContexts(next))
+  }, [storage, storageKey, updateContexts])
 
   const addSelection = useCallback((text: string, comment?: string) => {
     const trimmed = text.trim()
-    if (disabled || !trimmed) return
+    if (!trimmed) return
     commitContexts([
       ...contextsRef.current,
       { id: crypto.randomUUID(), type: 'selection', text: trimmed, comment: comment?.trim() || undefined },
     ])
-  }, [commitContexts, disabled])
+  }, [commitContexts])
 
   const addBrowserAnnotation = useCallback((annotation: BrowserAnnotation, screenshotAttachment?: Attachment) => {
-    if (disabled) return
     const normalized = normalizeBrowserAnnotation(annotation)
     if (!normalized) return
     commitContexts([
@@ -169,11 +180,19 @@ export function useComposerContexts({
         screenshotAttachment,
       },
     ])
-  }, [commitContexts, disabled])
+  }, [commitContexts])
+
+  // A message answers one other: a new reply takes the place of the last.
+  const setReply = useCallback((target: ReplyTarget) => {
+    commitContexts([
+      ...contextsRef.current.filter((context) => context.type !== 'reply'),
+      { type: 'reply', ...target },
+    ])
+  }, [commitContexts])
 
   const removeContext = useCallback((id: string) => {
     commitContexts(contextsRef.current.filter((context) => context.id !== id))
   }, [commitContexts])
 
-  return { contexts, addSelection, addBrowserAnnotation, removeContext, replaceContexts: commitContexts }
+  return { contexts, addSelection, addBrowserAnnotation, setReply, removeContext, replaceContexts: commitContexts }
 }

@@ -3,7 +3,7 @@ package sqlite
 import (
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func TestBackgroundWorkShowsInLoadedAndListedSessions(t *testing.T) {

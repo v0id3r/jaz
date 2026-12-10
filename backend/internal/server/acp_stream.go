@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/agent"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/agent"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 var errACPTurnRunning = errors.New("session is already running")
@@ -35,6 +35,12 @@ func (s *Server) streamACPSession(w http.ResponseWriter, flusher http.Flusher, c
 		writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamDone})
 		return
 	}
+	ctx, stop := context.WithCancel(clientCtx)
+	defer stop()
+	var changes <-chan sessionevents.Event
+	if s.Events != nil && !followUp {
+		changes = s.Events.Watch(ctx, session.ID, "acp", "acp_tool", sessionevents.TypeACPMessage, sessionevents.TypeACPThought, sessionevents.TypeSession, sessionevents.TypeTurnFinished)
+	}
 	releaseStream := s.ACP.RetainStream(session.ID)
 	defer releaseStream()
 	startCtx, cancelStart := serverACPBootstrapContextFrom(clientCtx)
@@ -56,7 +62,10 @@ func (s *Server) streamACPSession(w http.ResponseWriter, flusher http.Flusher, c
 		return
 	}
 	s.publishMessagesChanged(session.ID)
-	writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamAccepted})
+	writeStreamFrame(w, flusher, agent.StreamAccepted, struct {
+		agent.StreamEvent
+		TranscriptOmitted bool `json:"transcript_omitted,omitempty"`
+	}{agent.StreamEvent{Type: agent.StreamAccepted}, compact})
 	if followUp {
 		writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamDone})
 		return
@@ -66,8 +75,6 @@ func (s *Server) streamACPSession(w http.ResponseWriter, flusher http.Flusher, c
 	emittedAssistant := 0
 	emittedThought := 0
 	seenTools := map[string]struct{}{}
-	ticker := time.NewTicker(120 * time.Millisecond)
-	defer ticker.Stop()
 
 	for {
 		emitACPStream(w, flusher, stream, &emittedAssistant, &emittedThought, seenTools)
@@ -81,16 +88,16 @@ func (s *Server) streamACPSession(w http.ResponseWriter, flusher http.Flusher, c
 			return
 		}
 		select {
-		case <-clientCtx.Done():
+		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			stream, err = s.ACP.StreamStatus(session.ID)
-			if err != nil {
-				s.setSessionError(session, err.Error())
-				writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamError, Error: err.Error()})
-				writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamDone})
-				return
-			}
+		case <-changes:
+		}
+		stream, err = s.ACP.StreamStatus(session.ID)
+		if err != nil {
+			s.setSessionError(session, err.Error())
+			writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamError, Error: err.Error()})
+			writeSSE(w, flusher, agent.StreamEvent{Type: agent.StreamDone})
+			return
 		}
 	}
 }

@@ -1,301 +1,139 @@
-import { useQuery } from '@tanstack/react-query'
-import { Check, FileText, type LucideIcon, Mail } from 'lucide-react'
+import { CalendarDays, Check, FileText, type LucideIcon, Mail, MessageCircle } from 'lucide-react'
 import { motion } from 'motion/react'
 import { useEffect, useState } from 'react'
 import { BotAvatar } from '@/components/bots/BotAvatar'
-import { botsQuery } from '@/lib/api/bots'
-import type { BotAvatar as BotAvatarShape } from '@/lib/api/types'
+import { Input } from '@/components/ui/Input'
+import type { Bot } from '@/lib/api/types'
 import { BOT_COLORS } from '@/lib/bots'
 import { useReducedEffectsMotion } from '@/lib/effectsMotion'
 
-// Three bots at work on an open stage: the main bot every install starts
-// with, then two helpers the user could add. Each bot loops: typing dots, its
-// task streaming in and running, then the result with a cheer. A helper's
-// result travels its dotted line into the main bot, which catches it.
-// Coordinates are in the stage's 800×340 space. Resting faces follow the
-// cursor.
-type TeamBot = {
+// Where the bot's work comes from, and the curve each piece takes from there
+// to the bot, in the stage's 440×170 space with the bot at its middle.
+const SOURCES = (
+  [
+    { icon: Mail, at: [54, 34], curve: '110 34, 150 56, 180 76' },
+    { icon: CalendarDays, at: [386, 34], curve: '330 34, 290 56, 260 76' },
+    { icon: FileText, at: [30, 128], curve: '90 128, 140 112, 180 96' },
+    { icon: MessageCircle, at: [410, 128], curve: '350 128, 300 112, 260 96' },
+  ] satisfies { icon: LucideIcon; at: [number, number]; curve: string }[]
+).map(({ curve, ...source }) => ({ ...source, path: `M ${source.at[0]} ${source.at[1]} C ${curve}` }))
+
+const BOT = 88
+// One piece of work takes two beats: a beat on its way in, a beat being done.
+const BEAT = 1150
+
+const FLIGHT = { duration: BEAT / 1000, ease: 'easeInOut' } as const
+const FADE = { ...FLIGHT, times: [0, 0.15, 0.85, 1] }
+
+// The bot every install starts with, at work while it is named: pieces of
+// work fly in from the sides, it catches each, hops through it, and cheers it
+// done in a ring of sparks, its face following the cursor all the while. A
+// name left alone or emptied keeps the one the bot has.
+export function BotName({
+  bot,
+  name,
+  onNameChange,
+}: {
+  bot: Pick<Bot, 'name' | 'avatar'>
   name?: string
-  role: string
-  avatar?: BotAvatarShape
-  at: [number, number]
-  size: number
-  pace: number
-  handoff?: { path: string; icon: LucideIcon }
-  tasks: { doing: string; done: string }[]
-}
-
-const TEAM: TeamBot[] = [
-  {
-    role: 'Chief of staff',
-    at: [400, 178],
-    size: 96,
-    pace: 12,
-    tasks: [
-      { doing: 'Booking lunch with Lena', done: 'Lunch with Lena, Thursday 12:30' },
-      { doing: 'Planning your week', done: 'Mornings kept free for deep work' },
-      { doing: 'Preparing your 1:1 notes', done: '1:1 notes ready' },
-    ],
-  },
-  {
-    name: 'Scout',
-    role: 'Researcher',
-    avatar: { shape: 'squircle', color: 'orange' },
-    at: [140, 70],
-    size: 64,
-    pace: 13,
-    handoff: { path: 'M 182 72 C 270 66, 330 96, 356 140', icon: FileText },
-    tasks: [
-      { doing: 'Reading 14 battery papers', done: 'Battery brief ready' },
-      { doing: 'Comparing 3 CRM vendors', done: 'Vendor comparison ready' },
-      { doing: 'Watching competitor launches', done: '2 launches flagged' },
-    ],
-  },
-  {
-    name: 'Relay',
-    role: 'Inbox',
-    avatar: { shape: 'pill', color: 'purple' },
-    at: [660, 112],
-    size: 68,
-    pace: 8,
-    handoff: { path: 'M 618 110 C 540 106, 474 120, 446 146', icon: Mail },
-    tasks: [
-      { doing: 'Sorting 48 new emails', done: '6 need you today' },
-      { doing: 'Drafting replies', done: '4 drafts ready to send' },
-      { doing: 'Chasing late invoices', done: 'Followed up with 3 clients' },
-    ],
-  },
-]
-
-// The loop runs on a 400 ms tick: two of typing, `pace` of work, five of
-// result. A handoff lands four ticks after its result.
-const TICK = 400
-const TYPING = 2
-const RESULT = 5
-const FLIGHT = 4
-
-function momentAt(bot: TeamBot, index: number, tick: number) {
-  const local = tick - 2 - index
-  const cycle = TYPING + bot.pace + RESULT
-  const turn = Math.max(0, Math.floor(local / cycle))
-  const phase = local - turn * cycle
-  const count = (offset: number) => (local < offset ? 0 : Math.floor((local - offset) / cycle) + 1)
-  return {
-    stage: local < 0 ? 'hidden' : phase < TYPING ? 'typing' : phase < TYPING + bot.pace ? 'doing' : 'done',
-    task: bot.tasks[turn % bot.tasks.length],
-    turn,
-    finished: count(TYPING + bot.pace),
-    delivered: count(TYPING + bot.pace + FLIGHT),
-  } as const
-}
-
-export function BotTeam() {
-  const main = useQuery(botsQuery).data?.find((bot) => bot.main)
+  onNameChange: (name: string) => void
+}) {
   const reduced = useReducedEffectsMotion()
-  const [tick, setTick] = useState(0)
+  const [beat, setBeat] = useState(0)
   useEffect(() => {
-    const timer = window.setInterval(() => setTick((value) => value + 1), TICK)
+    const timer = window.setInterval(() => setBeat((value) => value + 1), BEAT)
     return () => window.clearInterval(timer)
   }, [])
-  const moments = TEAM.map((bot, index) => momentAt(bot, index, tick))
-  const received = moments.reduce((sum, { delivered }, index) => sum + (TEAM[index].handoff ? delivered : 0), 0)
+  const piece = Math.floor(beat / 2)
+  const working = beat % 2 === 1
+  const source = SOURCES[piece % SOURCES.length]
+  const color = BOT_COLORS[bot.avatar.color]
   return (
-    <div className="relative left-1/2 h-[340px] w-[800px] -translate-x-1/2">
-      <motion.svg
-        aria-hidden
-        viewBox="0 0 800 340"
-        className="absolute inset-0 text-ink/25"
-        initial={reduced ? false : { opacity: 0 }}
-        animate={{ opacity: 1, transition: { delay: 0.6, duration: 0.6 } }}
-      >
-        {TEAM.map((bot) =>
-          bot.handoff ? (
+    <div className="flex flex-col items-center gap-4">
+      <div className="relative h-[170px] w-[440px]">
+        <svg aria-hidden viewBox="0 0 440 170" className="absolute inset-0 text-ink/25">
+          {SOURCES.map(({ path }) => (
             <motion.path
-              key={bot.role}
-              d={bot.handoff.path}
+              key={path}
+              d={path}
               fill="none"
               stroke="currentColor"
-              strokeWidth={2}
+              strokeWidth={1.5}
               strokeLinecap="round"
-              strokeDasharray="0 8"
-              animate={reduced ? undefined : { strokeDashoffset: [0, -16] }}
+              strokeDasharray="0 6"
+              animate={reduced ? undefined : { strokeDashoffset: [0, -12] }}
               transition={{ duration: 1.2, repeat: Infinity, ease: 'linear' }}
             />
-          ) : null,
+          ))}
+        </svg>
+        {SOURCES.map(({ icon: Icon, at }, index) => (
+          <motion.span
+            key={index}
+            aria-hidden
+            className="absolute -ml-4 -mt-4 grid size-8 place-items-center rounded-[10px] bg-surface text-ink-2"
+            style={{ left: at[0], top: at[1] }}
+            initial={reduced ? false : { scale: 0, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            transition={{ type: 'spring', bounce: 0.45, duration: 0.6, delay: 0.25 + index * 0.08 }}
+          >
+            <Icon size={15} />
+          </motion.span>
+        ))}
+        {reduced || working ? null : (
+          <motion.span
+            key={piece}
+            aria-hidden
+            className="absolute left-0 top-0 grid size-6 place-items-center rounded-[7px] bg-ink text-bg shadow-[0_4px_12px_-4px_rgb(0_0_0/0.4)]"
+            style={{ offsetPath: `path('${source.path}')`, offsetRotate: '0deg' }}
+            initial={{ offsetDistance: '0%', opacity: 0, scale: 0.6 }}
+            animate={{ offsetDistance: '100%', opacity: [0, 1, 1, 0], scale: [0.6, 1, 1, 0.5] }}
+            transition={{ ...FLIGHT, opacity: FADE, scale: FADE }}
+          >
+            <source.icon size={12} />
+          </motion.span>
         )}
-      </motion.svg>
-      {TEAM.map((bot, index) => (
-        <TeamMember
-          key={bot.role}
-          bot={bot}
-          index={index}
-          name={bot.name ?? main?.name ?? 'Prime'}
-          avatar={bot.avatar ?? main?.avatar ?? { shape: 'blob', color: 'teal' }}
-          moment={moments[index]}
-          received={bot.handoff ? 0 : received}
-          reduced={reduced}
-        />
-      ))}
-    </div>
-  )
-}
-
-function TeamMember({
-  bot,
-  index,
-  name,
-  avatar,
-  moment: { stage, task, turn, finished },
-  received,
-  reduced,
-}: {
-  bot: TeamBot
-  index: number
-  name: string
-  avatar: BotAvatarShape
-  moment: ReturnType<typeof momentAt>
-  received: number
-  reduced: boolean
-}) {
-  const color = BOT_COLORS[avatar.color]
-  const handoff = bot.handoff
-  return (
-    <>
-      <div
-        className="absolute flex -translate-x-1/2 flex-col items-center"
-        style={{ left: bot.at[0], top: bot.at[1] - bot.size / 2 }}
-      >
         <motion.div
-          className="relative"
+          className="absolute left-1/2 top-1/2 -translate-1/2"
+          style={{ width: BOT, height: BOT }}
           initial={reduced ? false : { scale: 0.3, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
-          transition={{ type: 'spring', bounce: 0.5, duration: 0.7, delay: 0.15 + index * 0.12 }}
+          transition={{ type: 'spring', bounce: 0.5, duration: 0.7 }}
         >
-          <motion.div
-            animate={reduced ? undefined : { y: [0, -5, 0] }}
-            transition={{ duration: 3 + index * 0.7, repeat: Infinity, ease: 'easeInOut' }}
-          >
-            <BotAvatar avatar={avatar} size={bot.size} live completion={`${finished}:${received}`} />
-          </motion.div>
-          {!reduced && stage === 'done' && finished ? <Burst key={finished} color={color} radius={bot.size * 0.8} /> : null}
-          {!reduced && received ? (
+          <BotAvatar avatar={bot.avatar} size={BOT} live mood={working ? 'working' : 'idle'} completion={String(piece)} />
+          {reduced || !working ? null : (
             <motion.span
-              key={received}
+              key={piece}
               aria-hidden
               className="pointer-events-none absolute inset-0 rounded-full border-2"
               style={{ borderColor: color }}
               initial={{ scale: 0.9, opacity: 0.6 }}
-              animate={{ scale: 1.6, opacity: 0 }}
+              animate={{ scale: 1.5, opacity: 0 }}
               transition={{ duration: 0.8, ease: 'easeOut' }}
             />
-          ) : null}
+          )}
+          {reduced || working || !piece ? null : <Done key={piece} color={color} />}
         </motion.div>
-        <p className="mt-2 text-[13.5px] font-medium leading-tight text-ink">{name}</p>
-        <p className="text-[11.5px] text-ink-3">{bot.role}</p>
-        {stage === 'hidden' ? null : (
-          <motion.div
-            className="relative mt-3 whitespace-nowrap rounded-[14px] bg-surface px-3 pb-2 pt-1.5 text-[12px] leading-[18px]"
-            style={{ originY: 0 }}
-            initial={reduced ? false : { opacity: 0, scale: 0.5, y: -8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            transition={{ type: 'spring', bounce: 0.4, duration: 0.5 }}
-          >
-            <span aria-hidden className="absolute -top-1 left-1/2 size-2.5 -translate-x-1/2 rotate-45 rounded-[2px] bg-surface" />
-            {stage === 'typing' ? (
-              <TypingDots />
-            ) : stage === 'doing' ? (
-              <>
-                <Streamed key={`doing-${turn}`} text={task.doing} done={`${task.doing}…`} reduced={reduced} />
-                {reduced ? null : (
-                  <motion.span
-                    key={turn}
-                    aria-hidden
-                    className="absolute inset-x-3 bottom-[5px] h-[2px] origin-left rounded-full"
-                    style={{ background: color }}
-                    initial={{ scaleX: 0 }}
-                    animate={{ scaleX: 1 }}
-                    transition={{ duration: (bot.pace * TICK) / 1000, ease: 'linear' }}
-                  />
-                )}
-              </>
-            ) : (
-              <span className="flex items-center gap-1.5 text-ink-2">
-                <motion.span
-                  className="flex size-4 items-center justify-center rounded-full bg-ok text-bg"
-                  initial={reduced ? false : { scale: 0, rotate: -90 }}
-                  animate={{ scale: 1, rotate: 0 }}
-                  transition={{ type: 'spring', bounce: 0.6, duration: 0.5 }}
-                >
-                  <Check size={10} strokeWidth={3.5} />
-                </motion.span>
-                <Streamed key={`done-${turn}`} text={task.done} reduced={reduced} />
-              </span>
-            )}
-          </motion.div>
-        )}
       </div>
-      {handoff && stage === 'done' && !reduced ? (
-        <motion.span
-          key={finished}
-          className="absolute left-0 top-0 flex size-8 items-center justify-center rounded-[9px] bg-ink text-bg shadow-[0_4px_12px_-4px_rgb(0_0_0/0.4)]"
-          style={{ offsetPath: `path('${handoff.path}')`, offsetRotate: '0deg' }}
-          initial={{ offsetDistance: '0%', opacity: 0, scale: 0.6 }}
-          animate={{ offsetDistance: '100%', opacity: [0, 1, 1, 0], scale: [0.6, 1, 1, 0.5] }}
-          transition={{ ...HANDOFF, ease: 'easeInOut', opacity: HANDOFF_FADE, scale: HANDOFF_FADE }}
-        >
-          <handoff.icon size={15} />
-        </motion.span>
-      ) : null}
-    </>
-  )
-}
-
-const HANDOFF = { duration: 1.6, delay: 0.2 }
-const HANDOFF_FADE = { ...HANDOFF, times: [0, 0.12, 0.85, 1] }
-
-// Words arrive one at a time, like a reply streaming in. Once complete, the
-// line can carry its finished form (a working line gains its shimmer).
-function Streamed({ text, done, reduced }: { text: string; done?: string; reduced: boolean }) {
-  const words = text.split(' ')
-  const [shown, setShown] = useState(reduced ? words.length : 0)
-  useEffect(() => {
-    if (shown >= words.length) {
-      return
-    }
-    const timer = window.setTimeout(() => setShown(shown + 1), 70)
-    return () => window.clearTimeout(timer)
-  }, [shown, words.length])
-  if (shown >= words.length) {
-    return <span className={done ? 'live-shimmer' : undefined}>{done ?? text}</span>
-  }
-  return (
-    <span className={done ? 'text-ink-3' : undefined}>
-      {words.slice(0, shown).map((word, index) => (
-        <motion.span key={index} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.2 }}>
-          {index ? ` ${word}` : word}
-        </motion.span>
-      ))}
-    </span>
-  )
-}
-
-function TypingDots() {
-  return (
-    <span aria-label="Typing" className="flex h-[18px] items-center gap-1 px-0.5">
-      {[0, 1, 2].map((index) => (
-        <motion.span
-          key={index}
-          className="size-1.5 rounded-full bg-ink-3"
-          animate={{ y: [0, -3, 0], opacity: [0.4, 1, 0.4] }}
-          transition={{ duration: 0.9, repeat: Infinity, delay: index * 0.15 }}
+      <div className="w-[200px]">
+        <Input
+          value={name ?? bot.name}
+          onChange={(event) => onNameChange(event.target.value)}
+          placeholder={bot.name}
+          maxLength={20}
+          autoComplete="off"
+          spellCheck={false}
+          aria-label="Bot name"
+          className="text-center font-medium"
         />
-      ))}
-    </span>
+      </div>
+    </div>
   )
 }
 
-// A finished task throws a ring of sparks in the bot's colour.
-function Burst({ color, radius }: { color: string; radius: number }) {
+// A piece of work done: a ring of sparks in the bot's colour, and a tick that
+// lifts off its head.
+function Done({ color }: { color: string }) {
+  const radius = BOT * 0.8
   return (
     <span aria-hidden className="pointer-events-none absolute inset-0">
       {Array.from({ length: 8 }, (_, index) => {
@@ -311,6 +149,14 @@ function Burst({ color, radius }: { color: string; radius: number }) {
           />
         )
       })}
+      <motion.span
+        className="absolute -top-3 left-1/2 -ml-2.5 grid size-5 place-items-center rounded-full bg-ok text-bg"
+        initial={{ y: 6, scale: 0, opacity: 1 }}
+        animate={{ y: -22, scale: 1, opacity: [1, 1, 0] }}
+        transition={{ duration: 0.95, ease: 'easeOut', scale: { type: 'spring', bounce: 0.6, duration: 0.45 } }}
+      >
+        <Check size={12} strokeWidth={3.5} />
+      </motion.span>
     </span>
   )
 }

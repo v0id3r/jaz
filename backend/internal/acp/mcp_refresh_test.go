@@ -11,10 +11,10 @@ import (
 
 	"github.com/gluonfield/acp-transport/jsonrpc"
 	"github.com/gluonfield/acp-transport/stdio"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 type testMCPRevision struct{ value atomic.Uint64 }
@@ -38,7 +38,7 @@ func TestMCPRefreshRequiresAdvertisedCapabilityAndPolicy(t *testing.T) {
 	}
 }
 
-func TestRetireStaleMCPCatalog(t *testing.T) {
+func TestRetireStaleCatalog(t *testing.T) {
 	revision := &testMCPRevision{}
 	revision.value.Store(2)
 	store, err := jsonstore.New(t.TempDir())
@@ -62,11 +62,11 @@ func TestRetireStaleMCPCatalog(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			job := newIdleJob(storage.Session{ID: "mcp-retire"}, test.agent, "native", "", ModeState{})
-			process := &agentProcess{mcpPolicy: MCPServerPolicyAll, mcpRefresh: test.refresh}
+			process := &agentProcess{mcpProcess: mcpProcess{mcpPolicy: MCPServerPolicyAll, mcpAttached: true, mcpRefresh: test.refresh}}
 			if test.fresh {
 				process.mcpRevision = 2
 			}
-			manager.retireStaleMCPCatalog(job, process)
+			manager.retireStaleCatalog(job, process)
 			if job.retired != test.retired {
 				t.Fatalf("retired = %v, want %v", job.retired, test.retired)
 			}
@@ -75,7 +75,7 @@ func TestRetireStaleMCPCatalog(t *testing.T) {
 }
 
 func TestGrokRefreshVersionsOnlyTheProxyConnection(t *testing.T) {
-	manager := NewManager(nil, Config{MCPStore: staticMCPServerStore{servers: []mcpconfig.Server{
+	manager := NewManager(nil, Config{MCPServers: staticMCPServerStore{servers: []mcpconfig.Server{
 		{ID: "jaz_mcp", Name: "jaz_mcp", URL: "http://example.test/proxy", Transport: mcpconfig.TransportStreamableHTTP, Enabled: true, Headers: []mcpconfig.Header{{Name: mcpsession.HeaderName, Value: mcpsession.HeaderPlaceholder}}},
 		{ID: "jaztools", Name: "jaztools", URL: "http://example.test/jaztools", Transport: mcpconfig.TransportStreamableHTTP, Enabled: true},
 	}}}, nil)
@@ -102,7 +102,7 @@ func TestGrokRefreshVersionsOnlyTheProxyConnection(t *testing.T) {
 func TestGrokRefreshRequiresNativeAcknowledgement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	manager := NewManager(nil, Config{MCPStore: staticMCPServerStore{servers: []mcpconfig.Server{
+	manager := NewManager(nil, Config{MCPServers: staticMCPServerStore{servers: []mcpconfig.Server{
 		{ID: "jaz_mcp", Name: "jaz_mcp", URL: "http://example.test/proxy", Transport: mcpconfig.TransportStreamableHTTP, Enabled: true},
 	}}}, nil)
 	revision := &testMCPRevision{}

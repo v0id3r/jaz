@@ -1,15 +1,16 @@
 import { useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { apiWebSocket } from '@/lib/api/client'
+import { apiWebSocket, isCloudApiSession } from '@/lib/api/client'
 import { computerSettingsQuery } from '@/lib/api/settings'
 import { connectComputer } from '@/lib/computerConnection'
 
-export function useComputerControl(sessionId: string): void {
-  const settings = useQuery(computerSettingsQuery)
+export function useComputerControl(sessionId: string, enabled = true): void {
+  const active = enabled && !isCloudApiSession()
+  const settings = useQuery({ ...computerSettingsQuery, enabled: active })
   useEffect(() => {
     const host = window.jaz?.computer
-    if (host && settings.data?.enabled) {
+    if (active && host && settings.data?.enabled) {
       return connectComputer(() => apiWebSocket('/v1/sessions/' + encodeURIComponent(sessionId) + '/computer'), host, sessionId)
     }
-  }, [settings.data?.enabled, sessionId])
+  }, [active, settings.data?.enabled, sessionId])
 }

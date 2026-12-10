@@ -17,7 +17,8 @@ import {
   progressSurfaceFromEvent,
   taskSurfaceBelongsToSession,
 } from '@/lib/taskSurface'
-import { coalesceSessionEvents, liveAfterCursor, sessionEventPlacement } from '@/lib/sessionEvents'
+import { coalesceSessionEvents, sessionEventPlacement } from '@/lib/sessionEvents'
+import { reconcileLiveHistory } from '@/lib/sessionHistory'
 import type { TurnActivity } from '@/components/session/SessionLivenessIndicator'
 import {
   activePermissionIDs,
@@ -27,11 +28,11 @@ import {
 } from '@/lib/sessionPermissions'
 
 export function isCodexACPSession(session: Session | undefined): boolean {
-  return session?.runtime === 'acp' && session.runtime_ref?.agent?.trim().toLowerCase() === 'codex'
+  return session?.backend !== 'cloud' && session?.runtime === 'acp' && session.runtime_ref?.agent?.trim().toLowerCase() === 'codex'
 }
 
 export function sessionSupportsGoal(session: Session | undefined): boolean {
-  return session?.runtime === 'acp'
+  return session?.backend !== 'cloud' && session?.runtime === 'acp'
 }
 
 export function latestGoalEvent(sessionId: string, events: SessionEvent[]): GoalEvent | null | undefined {
@@ -192,10 +193,9 @@ export type SessionView = ReturnType<typeof deriveSessionView>
 
 export function deriveSessionView(
   data: SessionMessages,
-  streamedEvents: SessionEvent[],
+  incomingEvents: SessionEvent[],
   overview?: SessionOverview,
 ) {
-  const liveEvents = liveAfterCursor(streamedEvents, data.latest_event_seq ?? 0)
   const {
     session,
     messages,
@@ -215,6 +215,8 @@ export function deriveSessionView(
     acp_child_permissions: acpChildPermissions,
     events: persistedEvents = [],
   } = data
+  const cloud = session.backend === 'cloud'
+  const liveEvents = cloud ? reconcileLiveHistory(incomingEvents, data) : incomingEvents
   // The job snapshot is only a fallback: when events record the run, the
   // snapshot would repeat it and dump every tool call at the end.
   const eventsCoverOwnACP =
@@ -222,7 +224,10 @@ export function deriveSessionView(
       (event) =>
         (event.type === 'acp_message' || event.type === 'acp_thought' || event.type === 'acp_tool') &&
         event.acp?.id === session.id,
-    ) || hasStoredAssistantMessage(messages, acpAssistant)
+    )
+  const assistantCovered = hasStoredAssistantMessage(messages, acpAssistant) || (cloud
+    ? liveEvents.some((event) => event.type === 'acp_message' && event.acp?.id === session.id)
+    : eventsCoverOwnACP)
   const snapshotEvents: SessionEvent[] = [
     ...(session.runtime === 'acp'
       ? acpSnapshotEvents(
@@ -237,7 +242,7 @@ export function deriveSessionView(
             model: session.model,
             reasoning_effort: session.reasoning_effort,
             state: acpState ?? session.status,
-            assistant: eventsCoverOwnACP ? undefined : acpAssistant,
+            assistant: assistantCovered ? undefined : acpAssistant,
             thought: eventsCoverOwnACP ? undefined : acpThought,
             error: acpError,
             modes: acpModes,

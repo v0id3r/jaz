@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 )
 
 type SessionGoalStore interface {
@@ -102,7 +102,7 @@ func GoalProjectionFromEvent(event sessionevents.Event) (GoalProjection, bool, e
 	if event.Type != sessionevents.TypeGoalUpdate {
 		return GoalProjection{}, false, nil
 	}
-	event.NormalizePayload()
+	sessionevents.NormalizeStoredPayload(&event)
 	if event.Goal == nil {
 		return GoalProjection{}, true, fmt.Errorf("goal update missing goal")
 	}

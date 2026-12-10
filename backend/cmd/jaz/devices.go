@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/pressly/goose/v3"
-	configloader "github.com/wins/jaz/backend/internal/config"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	configloader "github.com/gluonfield/jaz/backend/internal/config"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 type devicesArgs struct {

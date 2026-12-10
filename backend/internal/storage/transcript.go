@@ -5,7 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/protocol"
 )
 
 var ErrTranscriptChanged = errors.New("session history changed; reload from the latest page")
@@ -19,17 +20,27 @@ const (
 )
 
 type TranscriptPage struct {
+	Unchanged bool
+	protocol.HistoryCursor
+	ProjectionSeed        protocol.Annotator
 	Messages              []Message
 	Events                []sessionevents.Event
-	HasEarlier            bool
 	BeforeMessageSeq      int64
 	BeforeEventSeq        int64
-	HistoryRevision       int64
 	LatestEventSeq        int64
 	HistoryTargetEventSeq int64
 }
 
+type TranscriptCheckpoint struct {
+	Revision int64 `json:"transcript_revision"`
+	Head     int64 `json:"latest_event_seq"`
+}
+
 type TranscriptPageRequest struct {
+	// AfterSeq is a canonical history cursor on both messages endpoints.
+	AfterSeq         *int64
+	BeforeSeq        int64
+	Limit            int
 	BeforeMessageSeq int64
 	BeforeEventSeq   int64
 	HistoryRevision  int64
@@ -41,6 +52,11 @@ type TranscriptPageReader interface {
 	LoadTranscriptSession(context.Context, string) (Session, error)
 	LoadTranscriptPage(context.Context, string, TranscriptPageRequest) (TranscriptPage, error)
 	LoadTranscriptSessions(context.Context, string, []string) (TranscriptSessions, error)
+}
+
+type BotConversation struct {
+	Messages []Message
+	Events   []sessionevents.Event
 }
 
 type TranscriptSessions struct {

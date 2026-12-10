@@ -5,18 +5,20 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/httpapi/agentsessions"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/httpapi/agentsessions"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestManagerInputStartsFreshAgentAfterVoiceConversation(t *testing.T) {
@@ -233,4 +235,142 @@ func TestManagerAdmissionWaitsForCompletionCallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManagerInputPreservesRunningPlanModeTurnAndInterruptReplacesIt(t *testing.T) {
+	store, root := newTestStore(t)
+	jaz := startJaz(t, testContext(t), store, root, map[string]string{
+		"JAZ_FAKE_ACP_NATIVE_STEERING": "1",
+		"JAZ_FAKE_ACP_UNIQUE_SESSION":  "1",
+	})
+	thread, err := jaz.manager.CreateSession(jaz.ctx, acp.SpawnRequest{Slug: "voice-plan", Directory: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jaz.manager.Send(jaz.ctx, acp.SendRequest{
+		Session: thread.ID, Message: "Draft plan: block until cancelled", PlanRequested: true, Completion: acp.CompletionAsync, FromUser: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForBlockingTool(t, jaz.ctx, jaz.manager, thread.ID)
+
+	// Spoken follow-up without plan_requested steers into the running plan-mode turn without cancelling it.
+	if _, err := jaz.manager.Input(jaz.ctx, acp.SteerRequest{
+		Session: thread.ID, Message: "Include rollback notes", FromUser: true,
+		Contexts: []storage.MessageContext{{Type: storage.ContextTypeVoice, ID: "call", RequestID: "plan-steer", Text: "User: Include rollback notes"}},
+	}); err != nil {
+		t.Fatalf("spoken steer into running plan turn failed: %v", err)
+	}
+	jaz.idle(thread.ID)
+	raw, err := os.ReadFile(filepath.Join(root, "requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"method":"session/cancel"`) {
+		t.Fatalf("spoken steer cancelled the running plan-mode turn: %s", raw)
+	}
+
+	// Running writable turn rejects spoken plan_requested=true without cancelling.
+	if _, err := jaz.manager.Send(jaz.ctx, acp.SendRequest{
+		Session: thread.ID, Message: "Apply edits: block until cancelled", Completion: acp.CompletionAsync, FromUser: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForBlockingTool(t, jaz.ctx, jaz.manager, thread.ID)
+	if _, err := jaz.manager.Input(jaz.ctx, acp.SteerRequest{
+		Session: thread.ID, Message: "Switch to plan mode", PlanRequested: true, FromUser: true,
+	}); err == nil || !strings.Contains(err.Error(), "cannot switch a running turn") {
+		t.Fatalf("expected plan change rejection, got %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(root, "requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"method":"session/cancel"`) {
+		t.Fatalf("rejected plan switch cancelled the running turn: %s", raw)
+	}
+
+	// Explicit Interrupt cancels the active turn and starts a fresh plan-mode turn.
+	if _, err := jaz.manager.Interrupt(jaz.ctx, acp.SendRequest{
+		Session: thread.ID, Message: "Stop and plan instead", PlanRequested: true, FromUser: true,
+		Contexts: []storage.MessageContext{{Type: storage.ContextTypeVoice, ID: "call", RequestID: "plan-interrupt", Text: "User: Stop and plan instead"}},
+	}); err != nil {
+		t.Fatalf("interrupt failed: %v", err)
+	}
+	jaz.idle(thread.ID)
+	raw, err = os.ReadFile(filepath.Join(root, "requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"method":"session/cancel"`) {
+		t.Fatalf("explicit interrupt did not cancel the active turn: %s", raw)
+	}
+	status, err := jaz.manager.Status(thread.ID)
+	if err != nil || status.Modes.CurrentModeID != "plan" {
+		t.Fatalf("interrupted turn lost plan mode: %+v, %v", status.Modes, err)
+	}
+
+	// Interrupt carrying only ClientRequestID (no voice context) is idempotent on retry
+	// and never cancels its own running replacement turn.
+	if _, err := jaz.manager.Send(jaz.ctx, acp.SendRequest{
+		Session: thread.ID, Message: "Work before client_request_id interrupt: block until cancelled", Completion: acp.CompletionAsync, FromUser: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForBlockingTool(t, jaz.ctx, jaz.manager, thread.ID)
+	interruptReq := acp.SendRequest{
+		Session:         thread.ID,
+		Message:         "Replacement turn: block until cancelled",
+		ClientRequestID: "client-only-interrupt-1",
+		FromUser:        true,
+	}
+	if _, err := jaz.manager.Interrupt(jaz.ctx, interruptReq); err != nil {
+		t.Fatalf("client_request_id interrupt failed: %v", err)
+	}
+	waitForBlockingTool(t, jaz.ctx, jaz.manager, thread.ID)
+	rawBeforeRetry, err := os.ReadFile(filepath.Join(root, "requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelsBeforeRetry := strings.Count(string(rawBeforeRetry), `"method":"session/cancel"`)
+	if _, err := jaz.manager.Interrupt(jaz.ctx, interruptReq); err != nil {
+		t.Fatalf("client_request_id interrupt retry failed: %v", err)
+	}
+	rawAfterRetry, err := os.ReadFile(filepath.Join(root, "requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(rawAfterRetry), `"method":"session/cancel"`); got != cancelsBeforeRetry {
+		t.Fatalf("retried client_request_id interrupt cancelled its own replacement turn: cancels %d -> %d", cancelsBeforeRetry, got)
+	}
+
+	// Direct ACP.Steer with ClientRequestID deduplicates exact retries without double-applying.
+	directSteerReq := acp.SteerRequest{
+		Session:         thread.ID,
+		Message:         "Direct steer once only",
+		ClientRequestID: "direct-steer-dedupe-1",
+		FromUser:        true,
+	}
+	if _, err := jaz.manager.Steer(jaz.ctx, directSteerReq); err != nil {
+		t.Fatalf("first direct steer failed: %v", err)
+	}
+	jaz.idle(thread.ID)
+	if _, err := jaz.manager.Steer(jaz.ctx, directSteerReq); err != nil {
+		t.Fatalf("retried direct steer failed: %v", err)
+	}
+	records, err := jaz.store.LoadMessageRecords(thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directSteerCount := 0
+	for _, rec := range records {
+		if rec.Role == "user" && rec.Content == "Direct steer once only" {
+			directSteerCount++
+		}
+	}
+	if directSteerCount != 1 {
+		t.Fatalf("expected direct ACP.Steer retry to persist once, got %d", directSteerCount)
+	}
+	_, _ = jaz.manager.Cancel(jaz.ctx, thread.ID)
+	jaz.idle(thread.ID)
 }

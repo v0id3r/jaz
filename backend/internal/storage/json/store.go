@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Store struct {
@@ -81,6 +81,10 @@ func (s *Store) CreateSession(input storage.CreateSession) (storage.Session, err
 	if runtime == "" {
 		runtime = storage.RuntimeACP
 	}
+	workspaceID := input.WorkspaceID
+	if workspaceID == "" {
+		workspaceID = storage.LocalWorkspaceID
+	}
 	session := storage.Session{
 		ID:              s.NewSessionID(),
 		Slug:            input.Slug,
@@ -95,6 +99,7 @@ func (s *Store) CreateSession(input storage.CreateSession) (storage.Session, err
 		ReasoningEffort: input.ReasoningEffort,
 		SourceType:      input.SourceType,
 		SourceID:        input.SourceID,
+		WorkspaceID:     workspaceID,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		LastAttentionAt: now,
@@ -299,6 +304,25 @@ func (s *Store) SetArchived(id string, archived bool) error {
 			stack = append(stack, child.ID)
 		}
 	}
+	return nil
+}
+
+func (s *Store) SetThreadSpace(id, spaceID string) error {
+	session, err := s.loadSessionByID(id)
+	if err != nil {
+		return err
+	}
+	session.SpaceID = spaceID
+	return s.saveSession(session)
+}
+
+// LoadBot finds no bot: this store keeps none.
+func (s *Store) LoadBot(string) (storage.BotRecord, error) {
+	return storage.BotRecord{}, storage.ErrBotNotFound
+}
+
+// DeleteSpaceLoops has nothing to delete: this store keeps no routines.
+func (s *Store) DeleteSpaceLoops(string, time.Time) error {
 	return nil
 }
 

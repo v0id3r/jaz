@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/viper"
 
-	"github.com/wins/jaz/backend/internal/mesh"
+	"github.com/gluonfield/jaz/backend/internal/mesh"
 )
 
 // RunnerConfig configures `jaz runner`. ReadOnly, ReadWrite and Writable hold

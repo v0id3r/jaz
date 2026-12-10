@@ -1,7 +1,9 @@
 package loops
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,29 +11,38 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/templates/looprun"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/templates/looprun"
+	"github.com/gluonfield/jaz/protocol/prompt"
+)
+
+var (
+	ErrNotFound    = errors.New("loop not found")
+	ErrProjectHeld = errors.New("project is paused or archived")
 )
 
 type Service struct {
-	Repo        Repository
-	Executor    Executor
-	Log         *log.Logger
-	Now         func() time.Time
-	MemoryPaths *MemoryPaths
-	// PromptExtras append sections, such as widget instructions or the
-	// owning bot's saved prompt, to the metadata prompt of each run.
-	PromptExtras    []func(Loop, Run) string
+	Repo            Repository
+	Executor        Executor
+	Log             *log.Logger
+	Now             func() time.Time
+	MemoryPaths     *MemoryPaths
+	workspace       func() string
 	ArtifactSurface func(Loop, Run) string
 	// RunCheck can fail a run whose turn ended well but left its work undone,
-	// as a widget run that published nothing.
+	// as a board run that published nothing.
 	RunCheck func(Loop, Run) error
 	// Notice posts a bot's message in its own chat.
 	Notice func(botID, text string) error
 	// ModelCheck refuses a routine whose runs would not start on the model it
 	// names.
 	ModelCheck func(Loop) error
-	mu         sync.Mutex
+	// Projects holds the runs of routines whose project is paused or archived.
+	Projects Projects
+	// Changed hears of the project of each routine a request creates,
+	// changes or deletes.
+	Changed func(spaceID string)
+	mu      sync.Mutex
 	// ours holds the runs this process created and has not finished, which a
 	// previous process cannot have left behind.
 	ours map[string]bool
@@ -43,25 +54,25 @@ type Service struct {
 }
 
 type RuntimePromptBuilder struct {
-	Repo         Repository
-	PromptExtras []func(Loop, Run) string
+	Repo   Repository
+	Extras []func(Loop, Run) prompt.Section
 }
 
-func (b RuntimePromptBuilder) For(loop Loop, run Run, now time.Time) (promptmodule.Modules, error) {
-	var extras []string
-	for _, section := range b.PromptExtras {
-		if extra := strings.TrimSpace(section(loop, run)); extra != "" {
-			extras = append(extras, extra)
-		}
-	}
+func (b RuntimePromptBuilder) For(loop Loop, run Run, now time.Time) (prompt.Sections, error) {
 	previous, err := b.Repo.RunBefore(run.ID)
 	if err != nil {
 		return nil, err
 	}
-	return SystemPromptExtensions(loop, run, previous, now, extras...), nil
+	var sections prompt.Sections
+	sections.Add(prompt.Routine, RunSystemPrompt(loop, run, previous, now))
+	for _, extra := range b.Extras {
+		section := extra(loop, run)
+		sections.Add(section.Kind, section.Text)
+	}
+	return sections, nil
 }
 
-func (b RuntimePromptBuilder) ForRun(runID string, now time.Time) (promptmodule.Modules, error) {
+func (b RuntimePromptBuilder) ForRun(runID string, now time.Time) (prompt.Sections, error) {
 	run, err := b.Repo.LoadRun(runID)
 	if err != nil {
 		return nil, err
@@ -78,12 +89,6 @@ type Option func(*Service)
 func WithMemoryPaths(paths *MemoryPaths) Option {
 	return func(s *Service) {
 		s.MemoryPaths = paths
-	}
-}
-
-func WithPromptExtras(extras ...func(Loop, Run) string) Option {
-	return func(s *Service) {
-		s.PromptExtras = append(s.PromptExtras, extras...)
 	}
 }
 
@@ -105,6 +110,34 @@ func WithModelCheck(check func(Loop) error) Option {
 	}
 }
 
+func WithProjects(projects Projects) Option {
+	return func(s *Service) {
+		s.Projects = projects
+	}
+}
+
+func WithWorkspace(fn func() string) Option {
+	return func(s *Service) {
+		s.workspace = fn
+	}
+}
+
+func (s *Service) ActiveWorkspaceID() string {
+	if s.workspace != nil {
+		if ws := s.workspace(); ws != "" {
+			return ws
+		}
+	}
+	return storage.LocalWorkspaceID
+}
+
+func normalizeWorkspaceID(workspaceID string) string {
+	if workspaceID == "" {
+		return storage.LocalWorkspaceID
+	}
+	return workspaceID
+}
+
 func NewService(repo Repository, executor Executor, logger *log.Logger, opts ...Option) *Service {
 	if logger == nil {
 		logger = log.Default()
@@ -116,10 +149,6 @@ func NewService(repo Repository, executor Executor, logger *log.Logger, opts ...
 	return service
 }
 
-func (s *Service) RuntimePromptBuilder() RuntimePromptBuilder {
-	return RuntimePromptBuilder{Repo: s.Repo, PromptExtras: s.PromptExtras}
-}
-
 func (s *Service) Create(input CreateLoop) (Loop, error) {
 	now := s.now()
 	input, nextRun, err := NormalizeCreate(input, now)
@@ -128,6 +157,7 @@ func (s *Service) Create(input CreateLoop) (Loop, error) {
 	}
 	loop := Loop{
 		ID:              s.Repo.NewLoopID(),
+		WorkspaceID:     normalizeWorkspaceID(cmp.Or(input.WorkspaceID, s.ActiveWorkspaceID())),
 		Name:            input.Name,
 		Prompt:          input.Prompt,
 		Schedule:        input.Schedule,
@@ -142,6 +172,7 @@ func (s *Service) Create(input CreateLoop) (Loop, error) {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		BotID:           input.BotID,
+		SpaceID:         input.SpaceID,
 		Trigger:         input.Trigger,
 		WhenMissed:      input.WhenMissed,
 		Thread:          input.Thread,
@@ -150,13 +181,20 @@ func (s *Service) Create(input CreateLoop) (Loop, error) {
 	if err := s.checkModel(Loop{}, loop); err != nil {
 		return Loop{}, err
 	}
+	if err := s.checkProject(loop.SpaceID); err != nil {
+		return Loop{}, err
+	}
 	ensureWebhookSecret(&loop)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.assignMemoryPathLocked(&loop); err != nil {
 		return Loop{}, err
 	}
-	return loop, s.Repo.SaveLoop(loop)
+	if err := s.Repo.SaveLoop(loop); err != nil {
+		return Loop{}, err
+	}
+	s.changed(loop)
+	return loop, nil
 }
 
 func (s *Service) Load(id string) (Loop, error) {
@@ -167,9 +205,45 @@ func (s *Service) Load(id string) (Loop, error) {
 	return s.blocked([]Loop{loop})[0], nil
 }
 
+func (s *Service) LoadForActiveWorkspace(id string) (Loop, error) {
+	loop, err := s.Load(id)
+	if err != nil {
+		return Loop{}, err
+	}
+	if normalizeWorkspaceID(loop.WorkspaceID) != s.ActiveWorkspaceID() {
+		return Loop{}, ErrNotFound
+	}
+	return loop, nil
+}
+
 func (s *Service) List() ([]Loop, error) {
+	return s.ListForWorkspace(s.ActiveWorkspaceID())
+}
+
+func (s *Service) ListAll() ([]Loop, error) {
 	items, err := s.Repo.ListLoops()
 	return s.blocked(items), err
+}
+
+func (s *Service) ListForWorkspace(workspaceID string) ([]Loop, error) {
+	ws := normalizeWorkspaceID(workspaceID)
+	if wsRepo, ok := s.Repo.(interface {
+		ListLoopsForWorkspace(string) ([]Loop, error)
+	}); ok {
+		items, err := wsRepo.ListLoopsForWorkspace(ws)
+		return s.blocked(items), err
+	}
+	items, err := s.Repo.ListLoops()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Loop, 0, len(items))
+	for _, item := range items {
+		if normalizeWorkspaceID(item.WorkspaceID) == ws {
+			out = append(out, item)
+		}
+	}
+	return s.blocked(out), nil
 }
 
 // blocked tells each active scheduled loop why its runs wait, if they do.
@@ -181,6 +255,9 @@ func (s *Service) blocked(items []Loop) []Loop {
 			items[i].Blocked = s.unsettled
 			if items[i].Blocked == "" && s.heldAway(items[i]) {
 				items[i].Blocked = "Waiting until you write to Jaz again. You have been away for 3 days."
+			}
+			if items[i].Blocked == "" {
+				items[i].Blocked = s.projectHold(items[i])
 			}
 		}
 	}
@@ -208,6 +285,11 @@ func (s *Service) Update(id string, input UpdateLoop) (Loop, error) {
 	if err := s.checkModel(current, next); err != nil {
 		return Loop{}, err
 	}
+	if next.SpaceID != current.SpaceID {
+		if err := s.checkProject(next.SpaceID); err != nil {
+			return Loop{}, err
+		}
+	}
 	next.UpdatedAt = now
 	ensureWebhookSecret(&next)
 	if err := s.Repo.SaveLoop(next); err != nil {
@@ -215,7 +297,42 @@ func (s *Service) Update(id string, input UpdateLoop) (Loop, error) {
 	}
 	saved, err := s.Repo.LoadLoop(id)
 	saved.WebhookSecret = next.WebhookSecret
+	if current.SpaceID != saved.SpaceID {
+		s.changed(current)
+	}
+	s.changed(saved)
 	return saved, err
+}
+
+// checkProject refuses a project that is missing, paused or archived for a
+// routine, as Jaz Cloud does.
+func (s *Service) checkProject(spaceID string) error {
+	if spaceID == "" || s.Projects == nil {
+		return nil
+	}
+	hold, err := s.Projects.Hold(spaceID)
+	if err != nil {
+		return err
+	}
+	if hold != "" {
+		return ErrProjectHeld
+	}
+	return nil
+}
+
+// projectHold says why loop's project holds its runs, if it does.
+func (s *Service) projectHold(loop Loop) string {
+	if loop.SpaceID == "" || s.Projects == nil {
+		return ""
+	}
+	hold, _ := s.Projects.Hold(loop.SpaceID)
+	return hold
+}
+
+func (s *Service) changed(loop Loop) {
+	if s.Changed != nil && loop.SpaceID != "" {
+		s.Changed(loop.SpaceID)
+	}
 }
 
 // checkModel refuses the model next's runs would start on when the request
@@ -242,7 +359,11 @@ func (s *Service) Delete(id string) error {
 	loop.Status = StatusDeleted
 	loop.NextRunAt = time.Time{}
 	loop.UpdatedAt = s.now()
-	return s.Repo.SaveLoop(loop)
+	if err := s.Repo.SaveLoop(loop); err != nil {
+		return err
+	}
+	s.changed(loop)
+	return nil
 }
 
 func (s *Service) Runs(loopID string, limit int) ([]Run, error) {
@@ -303,7 +424,7 @@ func (s *Service) StartDueAll(ctx context.Context) (int, error) {
 	}
 }
 
-// OnBoard reports whether loop publishes a widget to a board.
+// OnBoard reports whether loop publishes an app to a board.
 func (s *Service) OnBoard(loop Loop) bool {
 	return s.artifactSurface(loop, Run{}) != ""
 }
@@ -350,7 +471,7 @@ func (s *Service) fireLocked(loop Loop, events []string, taken []SeenEvent, now 
 	if loop.Status == StatusDeleted {
 		return Loop{}, Run{}, false, fmt.Errorf("loop %s has been deleted", loop.ID)
 	}
-	if s.heldAway(loop) {
+	if s.heldAway(loop) || s.projectHold(loop) != "" {
 		return Loop{}, Run{}, false, nil
 	}
 	runs, err := s.Repo.ActiveRuns(loop.ID)
@@ -561,18 +682,12 @@ func (s *Service) start(ctx context.Context, loop Loop, run Run) {
 		_ = s.Finish(run.ID, RunStatusError, "loop executor is not configured", false)
 		return
 	}
-	extensions, err := s.RuntimePromptBuilder().For(loop, run, s.now())
-	if err != nil {
-		_ = s.Finish(run.ID, RunStatusError, err.Error(), false)
-		return
-	}
 	go s.Executor.StartLoopRun(context.WithoutCancel(ctx), Execution{
-		Loop:                   loop,
-		Run:                    run,
-		Thread:                 s.thread(loop),
-		SystemPromptExtensions: extensions,
-		ArtifactSurface:        s.artifactSurface(loop, run),
-		Controller:             s,
+		Loop:            loop,
+		Run:             run,
+		Thread:          s.thread(loop),
+		ArtifactSurface: s.artifactSurface(loop, run),
+		Controller:      s,
 	})
 }
 
@@ -591,10 +706,6 @@ func (s *Service) artifactSurface(loop Loop, run Run) string {
 		return ""
 	}
 	return strings.TrimSpace(s.ArtifactSurface(loop, run))
-}
-
-func SystemPromptExtensions(loop Loop, run, previous Run, now time.Time, extras ...string) promptmodule.Modules {
-	return promptmodule.New(RunSystemPrompt(loop, run, previous, now, extras...))
 }
 
 func (s *Service) now() time.Time {
@@ -628,6 +739,12 @@ func (s *Service) claimDueRunLocked(now time.Time) (Loop, Run, bool, error) {
 		}
 		if s.heldAway(loop) {
 			if err := s.skipRunLocked(loop, scheduledFor, nextRun, now, awayReason); err != nil {
+				return Loop{}, Run{}, false, err
+			}
+			continue
+		}
+		if hold := s.projectHold(loop); hold != "" {
+			if err := s.skipRunLocked(loop, scheduledFor, nextRun, now, hold); err != nil {
 				return Loop{}, Run{}, false, err
 			}
 			continue
@@ -675,6 +792,9 @@ func (s *Service) startManualRunLocked(loopID string, now time.Time) (Loop, Run,
 	}
 	if loop.Status == StatusDeleted {
 		return Loop{}, Run{}, fmt.Errorf("loop %s has been deleted", loop.ID)
+	}
+	if s.projectHold(loop) != "" {
+		return Loop{}, Run{}, ErrProjectHeld
 	}
 	if runs, err := s.Repo.ActiveRuns(loop.ID); err != nil {
 		return Loop{}, Run{}, err

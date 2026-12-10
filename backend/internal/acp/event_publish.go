@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type eventProjection struct {
@@ -200,7 +200,7 @@ func (m *Manager) recordAndPublishEventsDirect(sessionID string, events []sessio
 			events[i].At = now
 		}
 		events[i] = annotator.Annotate(events[i])
-		storedEvents[i] = events[i].SlimForStorage()
+		storedEvents[i] = sessionevents.SlimForStorage(events[i])
 	}
 	if sessionID != "" {
 		if err := m.store.AppendSessionEvents(sessionID, storedEvents...); err != nil {

@@ -4,21 +4,35 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/botdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/botdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
 )
 
 func (s *Store) CreateSession(input storage.CreateSession) (storage.Session, error) {
 	s.writeMu.Lock()
+	session, err := s.newSessionLocked(input)
+	if err == nil {
+		err = s.insertNewSessionLocked(session, input.Commitment, nil)
+	}
+	s.writeMu.Unlock()
+	if err != nil {
+		return storage.Session{}, err
+	}
+	s.mirrorSession(session)
+	return session, nil
+}
 
+func (s *Store) newSessionLocked(input storage.CreateSession) (storage.Session, error) {
 	now := time.Now().UTC()
 	session := storage.Session{
 		ID:              s.NewSessionID(),
@@ -33,7 +47,9 @@ func (s *Store) CreateSession(input storage.CreateSession) (storage.Session, err
 		Model:           input.Model,
 		ReasoningEffort: input.ReasoningEffort,
 		SourceType:      input.SourceType,
+		Archived:        input.SourceType == storage.SourceSwarmWorker,
 		SourceID:        input.SourceID,
+		WorkspaceID:     firstNonEmpty(input.WorkspaceID, storage.LocalWorkspaceID),
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		LastAttentionAt: now,
@@ -41,24 +57,14 @@ func (s *Store) CreateSession(input storage.CreateSession) (storage.Session, err
 	if session.Slug == "" {
 		session.Slug = defaultSlug(session)
 	}
-	slug, err := s.uniqueSlugLocked(session.Slug, "")
-	if err != nil {
-		s.writeMu.Unlock()
-		return storage.Session{}, err
-	}
-	session.Slug = slug
-	err = s.insertNewSessionLocked(session, input.Commitment)
-	s.writeMu.Unlock()
-	if err != nil {
-		return storage.Session{}, err
-	}
-	s.mirrorSession(session)
-	return session, nil
+	var err error
+	session.Slug, err = s.uniqueSlugLocked(session.Slug, "")
+	return session, err
 }
 
 // insertNewSessionLocked saves a new thread together with its link to the
 // open commitment of its bot it serves, if any, which then waits on it.
-func (s *Store) insertNewSessionLocked(session storage.Session, commitment int64) error {
+func (s *Store) insertNewSessionLocked(session storage.Session, commitment int64, key *threaddb.InsertThreadCreationKeyParams) error {
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -75,6 +81,11 @@ func (s *Store) insertNewSessionLocked(session storage.Session, commitment int64
 	}
 	if commitment != 0 {
 		if err := linkCommitmentThread(ctx, botdb.New(tx), session.SourceID, session.ID, commitment); err != nil {
+			return err
+		}
+	}
+	if key != nil && key.RequestKey != "" {
+		if err := threaddb.New(tx).InsertThreadCreationKey(ctx, *key); err != nil {
 			return err
 		}
 	}
@@ -138,28 +149,32 @@ func (s *Store) SetArchived(id string, archived bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	ctx := context.Background()
-	if archived {
-		if main, err := threaddb.New(s.db).IsMainBot(ctx, id); err != nil || main {
-			return cmp.Or(err, storage.ErrMainBot)
-		}
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	q := threaddb.New(tx)
-	ids, err := q.ListSessionSubtree(ctx, id)
-	if err == nil {
-		err = q.SetArchived(ctx, threaddb.SetArchivedParams{
-			Archived: boolInt(archived),
-			Ids:      ids,
-		})
-	}
-	if err != nil {
-		_ = tx.Rollback()
+	defer tx.Rollback()
+	if err := setArchived(ctx, threaddb.New(tx), id, archived); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func setArchived(ctx context.Context, q *threaddb.Queries, id string, archived bool) error {
+	if archived {
+		if main, err := q.IsMainBot(ctx, id); err != nil || main {
+			return cmp.Or(err, storage.ErrMainBot)
+		}
+	}
+	ids, err := q.ListSessionSubtree(ctx, id)
+	if err != nil {
+		return err
+	}
+	updated, err := q.SetArchived(ctx, threaddb.SetArchivedParams{Archived: boolInt(archived), Ids: ids})
+	if err == nil && !archived && len(ids) > 0 && !slices.Contains(updated, id) {
+		return storage.ErrArchivedWorker
+	}
+	return err
 }
 
 func (s *Store) SetPinned(id string, pinned bool) error {
@@ -169,6 +184,22 @@ func (s *Store) SetPinned(id string, pinned bool) error {
 		Pinned: boolInt(pinned),
 		ID:     id,
 	})
+}
+
+func (s *Store) SetThreadSpace(id, spaceID string) error {
+	s.writeMu.Lock()
+	err := threaddb.New(s.db).SetThreadSpace(context.Background(), threaddb.SetThreadSpaceParams{
+		SpaceID: nullDBString(spaceID),
+		ID:      id,
+	})
+	s.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if current, err := s.LoadSession(id); err == nil {
+		s.mirrorSession(current)
+	}
+	return nil
 }
 
 func (s *Store) UpdateSessionTitle(id, title string) error {
@@ -312,20 +343,21 @@ func (s *Store) CompleteSession(id string, completedAt time.Time) error {
 }
 
 func (s *Store) ListSessions(filter storage.SessionFilter) ([]storage.Session, error) {
-	return s.listSessions(context.Background(), filter)
+	return listSessions(context.Background(), s.db, filter)
 }
 
-func (s *Store) listSessions(ctx context.Context, filter storage.SessionFilter) ([]storage.Session, error) {
-	q := threaddb.New(s.db)
+func listSessions(ctx context.Context, db *sql.DB, filter storage.SessionFilter) ([]storage.Session, error) {
+	q := threaddb.New(db)
 	params := sessionListParams(filter)
 	var (
-		rows []threaddb.Thread
+		rows []threaddb.ListSessionsRow
 		err  error
 	)
 	if filter.ParentOnly && filter.ParentID != "" {
-		rows, err = q.ListChildSessions(ctx, threaddb.ListChildSessionsParams{
+		children, childErr := q.ListChildSessions(ctx, threaddb.ListChildSessionsParams{
 			FilterParentID:         params.FilterParentID,
 			FilterArchived:         params.FilterArchived,
+			FilterWorkspaceID:      params.FilterWorkspaceID,
 			FilterRuntime:          params.FilterRuntime,
 			FilterSourceType:       params.FilterSourceType,
 			FilterSourceID:         params.FilterSourceID,
@@ -336,6 +368,11 @@ func (s *Store) listSessions(ctx context.Context, filter storage.SessionFilter) 
 			FilterAfterID:          params.FilterAfterID,
 			FilterAfterAttentionMs: params.FilterAfterAttentionMs,
 		})
+		err = childErr
+		rows = make([]threaddb.ListSessionsRow, 0, len(children))
+		for _, row := range children {
+			rows = append(rows, threaddb.ListSessionsRow(row))
+		}
 	} else {
 		rows, err = q.ListSessions(ctx, params)
 	}
@@ -344,10 +381,11 @@ func (s *Store) listSessions(ctx context.Context, filter storage.SessionFilter) 
 	}
 	sessions := make([]storage.Session, 0, len(rows))
 	for _, row := range rows {
-		session, err := sessionFromDB(row)
+		session, err := sessionFromDB(row.Thread)
 		if err != nil {
 			return nil, err
 		}
+		session.Transcript = &storage.TranscriptCheckpoint{Revision: row.Thread.TranscriptRevision, Head: row.TranscriptHead}
 		sessions = append(sessions, session)
 	}
 	return sessions, nil
@@ -392,6 +430,7 @@ func sessionListParams(filter storage.SessionFilter) threaddb.ListSessionsParams
 	}
 	params := threaddb.ListSessionsParams{
 		FilterQuery:            filter.Query,
+		FilterWorkspaceID:      filter.WorkspaceID,
 		FilterAfterAttentionMs: math.MaxInt64,
 		FilterArchived:         boolInt(filter.Archived),
 		FilterIncludeChildren:  boolInt(filter.IncludeChildren),
@@ -428,14 +467,19 @@ func (s *Store) loadSession(ref string) (storage.Session, error) {
 	if ref == "" {
 		return storage.Session{}, fmt.Errorf("session id or slug is required")
 	}
-	row, err := threaddb.New(s.db).GetSession(context.Background(), ref)
+	row, err := threaddb.New(s.db).GetSessionWithTranscript(context.Background(), ref)
 	if err == sql.ErrNoRows {
 		return storage.Session{}, fmt.Errorf("%w: %s", storage.ErrSessionNotFound, ref)
 	}
 	if err != nil {
 		return storage.Session{}, err
 	}
-	return sessionFromDB(row)
+	session, err := sessionFromDB(row.Thread)
+	if err != nil {
+		return storage.Session{}, err
+	}
+	session.Transcript = &storage.TranscriptCheckpoint{Revision: row.Thread.TranscriptRevision, Head: row.TranscriptHead}
+	return session, nil
 }
 
 func (s *Store) saveSessionLocked(session storage.Session, touchUpdated bool) error {
@@ -481,6 +525,10 @@ func insertSession(db threaddb.DBTX, session storage.Session) error {
 	if err != nil {
 		return err
 	}
+	additionalDirectories, err := runtimeDirectoriesColumn(runtimeRef.AdditionalDirectories)
+	if err != nil {
+		return err
+	}
 	pendingSteerMessage, err := storage.MarshalQueuedMessage(session.PendingSteer)
 	if err != nil {
 		return err
@@ -490,45 +538,48 @@ func insertSession(db threaddb.DBTX, session storage.Session) error {
 		return err
 	}
 	return threaddb.New(db).UpsertSession(context.Background(), threaddb.UpsertSessionParams{
-		ID:                    session.ID,
-		Slug:                  session.Slug,
-		Title:                 nullDBString(session.Title),
-		ManualTitle:           boolInt(session.ManualTitle),
-		TitleLocked:           boolInt(session.TitleLocked),
-		ParentID:              nullDBString(session.ParentID),
-		Status:                session.Status,
-		Runtime:               session.Runtime,
-		AcpAgent:              nullDBString(runtimeRef.Agent),
-		AcpSessionID:          nullDBString(runtimeRef.SessionID),
-		Cwd:                   nullDBString(runtimeRef.Cwd),
-		ArtifactSurface:       nullDBString(runtimeRef.ArtifactSurface),
-		McpServerPolicy:       nullDBString(runtimeRef.MCPServerPolicy),
-		DeferredMcpTools:      mcpDiscoveryColumn(runtimeRef.DeferredMCPTools),
-		ProjectPath:           nullDBString(runtimeRef.ProjectPath),
-		Error:                 nullDBString(session.Error),
-		ModelProvider:         nullDBString(session.ModelProvider),
-		Model:                 nullDBString(session.Model),
-		ReasoningEffort:       nullDBString(session.ReasoningEffort),
-		InputTokens:           session.Usage.InputTokens,
-		CachedInputTokens:     session.Usage.CachedInputTokens,
-		CachedWriteTokens:     session.Usage.CachedWriteTokens,
-		OutputTokens:          session.Usage.OutputTokens,
-		ReasoningOutputTokens: session.Usage.ReasoningOutputTokens,
-		TotalTokens:           session.Usage.TotalTokens,
-		ContextTokens:         session.Usage.ContextTokens,
-		ContextWindowTokens:   session.Usage.ContextWindowTokens,
-		QueuedMessages:        queuedMessages,
-		SourceType:            nullDBString(session.SourceType),
-		SourceID:              nullDBString(session.SourceID),
-		Archived:              boolInt(session.Archived),
-		Pinned:                boolInt(session.Pinned),
-		CreatedAtMs:           timeToMs(session.CreatedAt),
-		UpdatedAtMs:           timeToMs(session.UpdatedAt),
-		LastAttentionAtMs:     timeToMs(session.LastAttentionAt),
-		Unread:                boolInt(session.Unread),
-		PendingSteerMessage:   pendingSteerMessage,
-		Goal:                  goalState,
-		Turn:                  sessionTurnJSON(session.Turn),
+		ID:                       session.ID,
+		Slug:                     session.Slug,
+		Title:                    nullDBString(session.Title),
+		ManualTitle:              boolInt(session.ManualTitle),
+		TitleLocked:              boolInt(session.TitleLocked),
+		ParentID:                 nullDBString(session.ParentID),
+		Status:                   session.Status,
+		Runtime:                  session.Runtime,
+		AcpAgent:                 nullDBString(runtimeRef.Agent),
+		AcpSessionID:             nullDBString(runtimeRef.SessionID),
+		Cwd:                      nullDBString(runtimeRef.Cwd),
+		ArtifactSurface:          nullDBString(runtimeRef.ArtifactSurface),
+		McpServerPolicy:          nullDBString(runtimeRef.MCPServerPolicy),
+		CloudCredentialProfileID: nullDBString(runtimeRef.CloudCredentialProfileID),
+		DeferredMcpTools:         mcpDiscoveryColumn(runtimeRef.DeferredMCPTools),
+		ProjectPath:              nullDBString(runtimeRef.ProjectPath),
+		AdditionalDirectories:    additionalDirectories,
+		Error:                    nullDBString(session.Error),
+		ModelProvider:            nullDBString(session.ModelProvider),
+		Model:                    nullDBString(session.Model),
+		ReasoningEffort:          nullDBString(session.ReasoningEffort),
+		InputTokens:              session.Usage.InputTokens,
+		CachedInputTokens:        session.Usage.CachedInputTokens,
+		CachedWriteTokens:        session.Usage.CachedWriteTokens,
+		OutputTokens:             session.Usage.OutputTokens,
+		ReasoningOutputTokens:    session.Usage.ReasoningOutputTokens,
+		TotalTokens:              session.Usage.TotalTokens,
+		ContextTokens:            session.Usage.ContextTokens,
+		ContextWindowTokens:      session.Usage.ContextWindowTokens,
+		QueuedMessages:           queuedMessages,
+		SourceType:               nullDBString(session.SourceType),
+		SourceID:                 nullDBString(session.SourceID),
+		Archived:                 boolInt(session.Archived),
+		Pinned:                   boolInt(session.Pinned),
+		CreatedAtMs:              timeToMs(session.CreatedAt),
+		UpdatedAtMs:              timeToMs(session.UpdatedAt),
+		LastAttentionAtMs:        timeToMs(session.LastAttentionAt),
+		Unread:                   boolInt(session.Unread),
+		PendingSteerMessage:      pendingSteerMessage,
+		Goal:                     goalState,
+		Turn:                     sessionTurnJSON(session.Turn),
+		WorkspaceID:              firstNonEmpty(session.WorkspaceID, storage.LocalWorkspaceID),
 	})
 }
 
@@ -578,6 +629,8 @@ func sessionFromDB(row threaddb.Thread) (storage.Session, error) {
 		PendingSteer:           pendingSteerMessage,
 		SourceType:             row.SourceType.String,
 		SourceID:               row.SourceID.String,
+		WorkspaceID:            firstNonEmpty(row.WorkspaceID, storage.LocalWorkspaceID),
+		SpaceID:                row.SpaceID.String,
 		Archived:               row.Archived != 0,
 		Pinned:                 row.Pinned != 0,
 		CreatedAt:              msToTime(row.CreatedAtMs),
@@ -598,16 +651,24 @@ func sessionFromDB(row threaddb.Thread) (storage.Session, error) {
 	if session.Status == "" {
 		session.Status = storage.StatusIdle
 	}
-	if row.AcpAgent.Valid || row.AcpSessionID.Valid || row.Cwd.Valid || row.ArtifactSurface.Valid || row.McpServerPolicy.Valid || row.DeferredMcpTools != 0 || row.ProjectPath.Valid {
+	if row.AcpAgent.Valid || row.AcpSessionID.Valid || row.Cwd.Valid || row.ArtifactSurface.Valid || row.McpServerPolicy.Valid || row.DeferredMcpTools != 0 || row.ProjectPath.Valid || row.AdditionalDirectories.Valid {
+		var additional []storage.RuntimeDirectory
+		if row.AdditionalDirectories.Valid {
+			if err := json.Unmarshal([]byte(row.AdditionalDirectories.String), &additional); err != nil {
+				return storage.Session{}, fmt.Errorf("session additional directories: %w", err)
+			}
+		}
 		session.RuntimeRef = &storage.RuntimeRef{
-			Type:             session.Runtime,
-			Agent:            row.AcpAgent.String,
-			SessionID:        row.AcpSessionID.String,
-			Cwd:              row.Cwd.String,
-			ProjectPath:      row.ProjectPath.String,
-			ArtifactSurface:  row.ArtifactSurface.String,
-			MCPServerPolicy:  row.McpServerPolicy.String,
-			DeferredMCPTools: mcpDiscoveryOverride(row.DeferredMcpTools),
+			Type:                     session.Runtime,
+			Agent:                    row.AcpAgent.String,
+			SessionID:                row.AcpSessionID.String,
+			Cwd:                      row.Cwd.String,
+			ProjectPath:              row.ProjectPath.String,
+			ArtifactSurface:          row.ArtifactSurface.String,
+			MCPServerPolicy:          row.McpServerPolicy.String,
+			CloudCredentialProfileID: row.CloudCredentialProfileID.String,
+			DeferredMCPTools:         mcpDiscoveryOverride(row.DeferredMcpTools),
+			AdditionalDirectories:    additional,
 		}
 	}
 	return session, nil
@@ -690,25 +751,29 @@ func (s *Store) uniqueSlugLocked(value, currentID string) (string, error) {
 	base := normalizeSlug(value)
 	slug := base
 	for i := 2; ; i++ {
-		found, err := threaddb.New(s.db).GetThreadIDBySlug(context.Background(), slug)
-		if err == sql.ErrNoRows || found == currentID {
-			return slug, nil
-		}
-		if err != nil {
-			return "", err
+		if _, reserved := s.creationSlugs[slug]; !reserved {
+			found, err := threaddb.New(s.db).GetThreadIDBySlug(context.Background(), slug)
+			if err == sql.ErrNoRows || found == currentID {
+				return slug, nil
+			}
+			if err != nil {
+				return "", err
+			}
 		}
 		slug = fmt.Sprintf("%s-%d", base, i)
 	}
 }
 
 type runtimeRefColumnsRow struct {
-	Agent            string
-	SessionID        string
-	Cwd              string
-	ArtifactSurface  string
-	MCPServerPolicy  string
-	DeferredMCPTools *bool
-	ProjectPath      string
+	CloudCredentialProfileID string
+	Agent                    string
+	SessionID                string
+	Cwd                      string
+	ArtifactSurface          string
+	MCPServerPolicy          string
+	DeferredMCPTools         *bool
+	ProjectPath              string
+	AdditionalDirectories    []storage.RuntimeDirectory
 }
 
 func runtimeRefColumns(session storage.Session) runtimeRefColumnsRow {
@@ -716,14 +781,24 @@ func runtimeRefColumns(session storage.Session) runtimeRefColumnsRow {
 		return runtimeRefColumnsRow{}
 	}
 	return runtimeRefColumnsRow{
-		Agent:            session.RuntimeRef.Agent,
-		SessionID:        session.RuntimeRef.SessionID,
-		Cwd:              session.RuntimeRef.Cwd,
-		ArtifactSurface:  session.RuntimeRef.ArtifactSurface,
-		MCPServerPolicy:  session.RuntimeRef.MCPServerPolicy,
-		DeferredMCPTools: session.RuntimeRef.DeferredMCPTools,
-		ProjectPath:      session.RuntimeRef.ProjectPath,
+		Agent:                    session.RuntimeRef.Agent,
+		SessionID:                session.RuntimeRef.SessionID,
+		Cwd:                      session.RuntimeRef.Cwd,
+		ArtifactSurface:          session.RuntimeRef.ArtifactSurface,
+		MCPServerPolicy:          session.RuntimeRef.MCPServerPolicy,
+		CloudCredentialProfileID: session.RuntimeRef.CloudCredentialProfileID,
+		DeferredMCPTools:         session.RuntimeRef.DeferredMCPTools,
+		ProjectPath:              session.RuntimeRef.ProjectPath,
+		AdditionalDirectories:    session.RuntimeRef.AdditionalDirectories,
 	}
+}
+
+func runtimeDirectoriesColumn(dirs []storage.RuntimeDirectory) (sql.NullString, error) {
+	if len(dirs) == 0 {
+		return sql.NullString{}, nil
+	}
+	data, err := json.Marshal(dirs)
+	return sql.NullString{String: string(data), Valid: true}, err
 }
 
 func mcpDiscoveryColumn(override *bool) int64 {

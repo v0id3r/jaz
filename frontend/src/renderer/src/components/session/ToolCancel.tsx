@@ -9,7 +9,7 @@ import { isRunningToolStatus } from './toolPresentation'
 export const ToolCancelContext = createContext<((toolCallId: string) => Promise<void>) | undefined>(undefined)
 
 /** The stop control of a running tool call the agent offered to cancel. */
-export function ToolCancelButton({ call, active }: { call: ACPToolCall; active: boolean }) {
+export function ToolCancelButton({ call, active }: { call: Pick<ACPToolCall, 'id' | 'cancellable' | 'status'>; active: boolean }) {
   const cancel = useContext(ToolCancelContext)
   const toast = useToast()
   const [pending, setPending] = useState(false)

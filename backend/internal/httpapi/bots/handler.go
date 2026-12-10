@@ -5,10 +5,10 @@ import (
 	"errors"
 	"net/http"
 
-	botcore "github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/httpapi"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	botcore "github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Handler struct {
@@ -38,8 +38,8 @@ type messageRequest struct {
 	AttachmentIDs []string `json:"attachment_ids"`
 }
 
-func (h *Handler) List(w http.ResponseWriter, _ *http.Request) {
-	bots, err := h.bots.List()
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	bots, err := h.bots.ListWithPrimary(r.Context())
 	if err != nil {
 		httpapi.WriteError(w, http.StatusInternalServerError, err)
 		return
@@ -47,8 +47,13 @@ func (h *Handler) List(w http.ResponseWriter, _ *http.Request) {
 	httpapi.WriteJSON(w, http.StatusOK, listResponse{Bots: bots})
 }
 
+func (h *Handler) Primary(w http.ResponseWriter, r *http.Request) {
+	bot, err := h.bots.Primary(r.Context())
+	writeBot(w, bot, err)
+}
+
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
-	bot, err := h.bots.Load(r.PathValue("bot"))
+	bot, err := h.bots.LoadForActiveWorkspace(r.PathValue("bot"))
 	writeBot(w, bot, err)
 }
 
@@ -75,7 +80,12 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &input) {
 		return
 	}
-	bot, err := h.bots.Update(r.Context(), r.PathValue("bot"), input)
+	id := r.PathValue("bot")
+	if _, err := h.bots.LoadForActiveWorkspace(id); err != nil {
+		httpapi.WriteError(w, errorStatus(err), err)
+		return
+	}
+	bot, err := h.bots.Update(r.Context(), id, input)
 	writeBot(w, bot, err)
 }
 
@@ -92,7 +102,12 @@ func (h *Handler) Pin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
-	if err := h.bots.Delete(r.PathValue("bot")); err != nil {
+	id := r.PathValue("bot")
+	if _, err := h.bots.LoadForActiveWorkspace(id); err != nil {
+		httpapi.WriteError(w, errorStatus(err), err)
+		return
+	}
+	if err := h.bots.Delete(id); err != nil {
 		httpapi.WriteError(w, errorStatus(err), err)
 		return
 	}
@@ -104,7 +119,12 @@ func (h *Handler) Post(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &input) {
 		return
 	}
-	if err := h.bots.Post(r.PathValue("bot"), input.Text, input.AttachmentIDs); err != nil {
+	id := r.PathValue("bot")
+	if _, err := h.bots.LoadForActiveWorkspace(id); err != nil {
+		httpapi.WriteError(w, errorStatus(err), err)
+		return
+	}
+	if err := h.bots.Post(id, input.Text, input.AttachmentIDs); err != nil {
 		httpapi.WriteError(w, errorStatus(err), err)
 		return
 	}
@@ -128,6 +148,9 @@ func writeBot(w http.ResponseWriter, bot botcore.Bot, err error) {
 }
 
 func errorStatus(err error) int {
+	if errors.Is(err, storage.ErrMainBot) {
+		return http.StatusConflict
+	}
 	if errors.Is(err, storage.ErrBotNotFound) {
 		return http.StatusNotFound
 	}

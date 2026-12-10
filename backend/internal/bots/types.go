@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 const (
@@ -29,6 +29,7 @@ type Avatar struct {
 
 type Bot struct {
 	ID              string    `json:"id"`
+	WorkspaceID     string    `json:"workspace_id,omitempty"`
 	Kind            string    `json:"kind"`
 	Name            string    `json:"name"`
 	Prompt          string    `json:"prompt,omitempty"`
@@ -72,18 +73,20 @@ type CreateBot struct {
 	Agent      string    `json:"agent,omitempty"`
 	Model      string    `json:"model,omitempty"`
 	// StoredModel marks Model as saved earlier, as an adopted routine's is.
-	StoredModel bool `json:"-"`
-	Main        bool `json:"-"`
+	StoredModel bool   `json:"-"`
+	Main        bool   `json:"-"`
+	WorkspaceID string `json:"-"`
 }
 
 type UpdateBot struct {
+	Main           *bool     `json:"main,omitempty"`
 	Workspaces     *[]string `json:"workspaces,omitempty"`
 	Plugins        *[]string `json:"plugins,omitempty"`
 	InheritPlugins bool      `json:"inherit_plugins,omitempty"`
 	Name           *string   `json:"name,omitempty"`
-	Prompt     *string   `json:"prompt,omitempty"`
-	Avatar     *Avatar   `json:"avatar,omitempty"`
-	Members    *[]string `json:"members,omitempty"`
+	Prompt         *string   `json:"prompt,omitempty"`
+	Avatar         *Avatar   `json:"avatar,omitempty"`
+	Members        *[]string `json:"members,omitempty"`
 	// Agent moves the bot to another agent, which starts a fresh native session.
 	Agent *string `json:"agent,omitempty"`
 	// Model picks the model the bot's agent runs with, together with

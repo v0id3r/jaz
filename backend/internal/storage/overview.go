@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 )
 
 type SessionOverview struct {
@@ -29,4 +29,9 @@ type OverviewThread struct {
 
 type SessionOverviewReader interface {
 	LoadSessionOverview(context.Context, string) (SessionOverview, error)
+}
+
+type ChildThreadTitle struct {
+	ID    string
+	Title string
 }

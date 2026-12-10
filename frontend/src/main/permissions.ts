@@ -1,3 +1,5 @@
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { IpcMainEvent, IpcMainInvokeEvent, Session, WebContents } from 'electron'
 
 interface PermissionDetails {
@@ -11,13 +13,28 @@ export const RENDERER_SCHEME = 'app'
 export const RENDERER_HOST = 'jaz'
 export const RENDERER_DOCUMENT = `${RENDERER_SCHEME}://${RENDERER_HOST}/index.html`
 
-export function isTrustedRendererURL(value: string | undefined): boolean {
+let trustedRendererPath = resolve(__dirname, '../renderer/index.html')
+
+export function setTrustedRendererPath(path: string): void {
+  trustedRendererPath = resolve(path)
+}
+
+export function getTrustedRendererPath(): string {
+  return trustedRendererPath
+}
+
+export function isTrustedRendererURL(value: string | undefined, expectedPath = trustedRendererPath): boolean {
   if (!value) return false
   try {
     const url = new URL(value)
     const devURL = process.env['ELECTRON_RENDERER_URL']
-    if (devURL) return url.origin === new URL(devURL).origin
-    return url.protocol === `${RENDERER_SCHEME}:` && url.host === RENDERER_HOST && url.pathname === '/index.html'
+    if (devURL) {
+      return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === new URL(devURL).origin
+    }
+    if (url.protocol === `${RENDERER_SCHEME}:`) {
+      return url.host === RENDERER_HOST && url.pathname === '/index.html'
+    }
+    return url.protocol === 'file:' && resolve(fileURLToPath(url)) === resolve(expectedPath)
   } catch {
     return false
   }
@@ -49,8 +66,20 @@ export function configureAppPermissions(target: Session): void {
 // IPC that drives the machine (computer use, system permission prompts) only
 // answers Jaz's own top-level renderer; returns the sender's id.
 export function trustedWindow(event: IpcMainEvent | IpcMainInvokeEvent): number {
-  if (event.sender.getType() !== 'window' || event.senderFrame !== event.sender.mainFrame || !isTrustedRendererURL(event.senderFrame.url)) {
+  const { sender, senderFrame } = event
+  if (!senderFrame || sender.getType() !== 'window' || senderFrame !== sender.mainFrame || !isTrustedRendererURL(senderFrame.url)) {
     throw new Error('Requires a trusted Jaz window')
   }
-  return event.sender.id
+  return sender.id
+}
+
+export function trustedWindowListener<Args extends unknown[]>(listener: (event: IpcMainEvent, ...args: Args) => void) {
+  return (event: IpcMainEvent, ...args: Args): void => {
+    try {
+      trustedWindow(event)
+    } catch {
+      return
+    }
+    listener(event, ...args)
+  }
 }

@@ -13,15 +13,17 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	"github.com/wins/jaz/backend/internal/sessionrecovery"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	"github.com/gluonfield/jaz/backend/internal/sessionrecovery"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/protocol/prompt"
 )
 
 // jazProcess is one run of the Jaz server over a lasting store: the real ACP
@@ -56,9 +58,20 @@ func startJazAgent(t *testing.T, ctx context.Context, store *sqlitestore.Store, 
 	env["JAZ_FAKE_ACP_REQUEST_LOG"] = filepath.Join(root, "requests.jsonl")
 	env["JAZ_FAKE_ACP_TURN_LOG"] = filepath.Join(root, "turns.log")
 	// Turns open with the note Jaz gives bots, as in production.
+	inst := instructions.NewLocalFSStore(root, instructions.WithBotHomeResolver(bots.HomeResolver(store)))
 	manager := newFakeNamedAgentManagerWithOptions(t, store, root, agent, env, "", "", func(cfg *acp.Config) {
-		cfg.TurnNote = bots.TurnNote(store)
+		cfg.TurnNote = bots.TurnNote(store, inst)
 		cfg.SteerNote = bots.SteerNote(store)
+		cfg.RuntimeContext = func(session storage.Session, runID string) (prompt.Sections, error) {
+			if runID == "" && session.SourceType == storage.SourceLoopRun {
+				runID = session.SourceID
+			}
+			if runID == "" {
+				return nil, nil
+			}
+			builder := loops.RuntimePromptBuilder{Repo: store, Extras: []func(loops.Loop, loops.Run) prompt.Section{bots.RoutineInstructions(store)}}
+			return builder.ForRun(runID, time.Now())
+		}
 	})
 	t.Cleanup(manager.Close)
 	locks := sessionlock.New()
@@ -66,9 +79,9 @@ func startJazAgent(t *testing.T, ctx context.Context, store *sqlitestore.Store, 
 	manager.Events = events
 	handler := &server.Server{Store: store, ACP: manager, Locks: locks, Events: events}
 	runner := server.NewLoopRunner(handler)
-	service := loops.NewService(store, runner, log.New(io.Discard), loops.WithPromptExtras(bots.RoutineInstructions(store)), loops.WithModelCheck(runner.CheckModel))
+	service := loops.NewService(store, runner, log.New(io.Discard), loops.WithModelCheck(runner.CheckModel))
 	handler.Loops = service
-	botService := bots.NewService(store, root, manager, handler, handler, service, events, log.New(io.Discard))
+	botService := bots.NewService(store, root, inst, manager, handler, handler, service, events, log.New(io.Discard))
 	finishing := &atomic.Int64{}
 	manager.TurnEnding = botService.TurnEnding
 	manager.TurnFinished = func(ctx context.Context, job acp.Job) {

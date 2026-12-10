@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/plugins/manifest"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/pkg/integrations"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/plugins/manifest"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/pkg/integrations"
 )
 
 const (
@@ -78,12 +78,23 @@ func (s *Service) IsEnabled(ctx context.Context, pluginID string) bool {
 	return s.store.IsEnabled(ctx, pluginID)
 }
 
+func (s *Service) activeWorkspaceID() string {
+	if s.store != nil {
+		return s.store.ActiveWorkspaceID()
+	}
+	return storage.LocalWorkspaceID
+}
+
+func (s *Service) isLocalWorkspace() bool {
+	return s.activeWorkspaceID() == storage.LocalWorkspaceID
+}
+
 func (s *Service) List(ctx context.Context, loopbackAllowed bool) (CatalogResponse, error) {
 	states := s.stateMap(ctx)
 	seen := map[string]bool{}
 	var out []Plugin
 
-	if s.connections != nil {
+	if s.isLocalWorkspace() && s.connections != nil {
 		natives, err := s.connections.ListPlugins(ctx, loopbackAllowed)
 		if err != nil {
 			return CatalogResponse{}, err
@@ -159,13 +170,15 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (Plug
 	if s.state == nil {
 		return Plugin{}, fmt.Errorf("%w: plugin state store unavailable", ErrInvalid)
 	}
-	record, ok, err := s.state.GetPluginState(ctx, id)
+	ws := s.activeWorkspaceID()
+	record, ok, err := s.state.GetPluginState(ctx, ws, id)
 	if err != nil {
 		return Plugin{}, err
 	}
 	if !ok {
-		record = storage.PluginStateRecord{PluginID: id}
+		record = storage.PluginStateRecord{WorkspaceID: ws, PluginID: id}
 	}
+	record.WorkspaceID = ws
 	record.Enabled = enabled
 	if err := s.state.SavePluginState(ctx, record); err != nil {
 		return Plugin{}, err
@@ -184,13 +197,15 @@ func (s *Service) SaveConfig(ctx context.Context, id string, values map[string]s
 	if s.state == nil {
 		return Plugin{}, fmt.Errorf("%w: plugin state store unavailable", ErrInvalid)
 	}
-	record, ok, err := s.state.GetPluginState(ctx, id)
+	ws := s.activeWorkspaceID()
+	record, ok, err := s.state.GetPluginState(ctx, ws, id)
 	if err != nil {
 		return Plugin{}, err
 	}
 	if !ok {
-		record = storage.PluginStateRecord{PluginID: id, Enabled: true}
+		record = storage.PluginStateRecord{WorkspaceID: ws, PluginID: id, Enabled: true}
 	}
+	record.WorkspaceID = ws
 	if record.Config == nil {
 		record.Config = map[string]string{}
 	}
@@ -216,29 +231,22 @@ func (s *Service) Connect(ctx context.Context, id string, opts connections.Start
 	if s.connect == nil {
 		return connections.ConnectResult{}, errors.New("connections are not configured")
 	}
-	if s.connections != nil && s.connections.Catalog().IsNative(id) {
+	if s.isLocalWorkspace() && s.connections != nil && s.connections.Catalog().IsNative(id) {
 		return s.connect.Start(ctx, id, opts)
 	}
 	plugin, err := s.Get(ctx, id, opts.MCP.LoopbackAllowed)
 	if err != nil {
 		return connections.ConnectResult{}, err
 	}
+	if plugin.Auth == nil {
+		return connections.ConnectResult{}, fmt.Errorf("%w: plugin %q does not use OAuth", ErrInvalid, id)
+	}
 	installedNow := false
 	if !plugin.Installed {
 		if plugin.Source == nil || plugin.Source.Repository == "" {
 			return connections.ConnectResult{}, fmt.Errorf("%w: plugin %q cannot be connected before installation", ErrInvalid, id)
 		}
-		var paths []string
-		if plugin.Source.Path != "" {
-			paths = []string{plugin.Source.Path}
-		}
-		if _, err := s.store.InstallRepository(ctx, RepositoryInput{
-			Repository: plugin.Source.Repository,
-			Ref:        plugin.Source.Ref,
-			Paths:      paths,
-			PluginID:   plugin.ID,
-			SourceID:   plugin.Source.ID,
-		}); err != nil {
+		if _, err := s.store.InstallRepository(ctx, plugin.Source.installInput(plugin.ID)); err != nil {
 			return connections.ConnectResult{}, err
 		}
 		installedNow = true
@@ -247,14 +255,12 @@ func (s *Service) Connect(ctx context.Context, id string, opts connections.Start
 			return connections.ConnectResult{}, err
 		}
 	}
-	for _, srv := range plugin.MCPServers {
-		if srv.Transport == string(mcpconfig.TransportStreamableHTTP) && srv.URL != "" {
-			res, startErr := s.connect.StartMCP(ctx, plugin.ID, MCPServerID(plugin.ID, srv.Name), plugin.DisplayName, srv.URL, opts.MCP)
-			if startErr != nil && installedNow && isPureRemoteMCP(plugin) {
-				_ = s.store.Remove(plugin.ID)
-			}
-			return res, startErr
+	if srv, ok := plugin.oauthMCPServer(); ok {
+		res, startErr := s.connect.StartMCP(ctx, plugin.ID, MCPServerID(plugin.ID, srv.Name), plugin.DisplayName, srv.URL, opts.MCP)
+		if startErr != nil && installedNow && isPureRemoteMCP(plugin) {
+			_ = s.store.Remove(plugin.ID)
 		}
+		return res, startErr
 	}
 	if installedNow && isPureRemoteMCP(plugin) {
 		_ = s.store.Remove(plugin.ID)
@@ -263,7 +269,7 @@ func (s *Service) Connect(ctx context.Context, id string, opts connections.Start
 }
 
 func (s *Service) DisconnectAccount(ctx context.Context, accountID string) (connections.DisconnectResult, error) {
-	if s.connections == nil {
+	if !s.isLocalWorkspace() || s.connections == nil {
 		return connections.DisconnectResult{}, connections.ErrConnectionNotFound
 	}
 	result, err := s.connections.DisconnectAccount(ctx, accountID)
@@ -342,20 +348,7 @@ func (s *Service) installFromBrowse(ctx context.Context, pluginID string) (Insta
 			if entry.ID != pluginID {
 				continue
 			}
-			repo := cmp.Or(entry.Repository, src.Repository)
-			ref := cmp.Or(entry.Ref, src.Ref)
-			var paths []string
-			if entry.Path != "" {
-				paths = []string{entry.Path}
-			}
-			return s.store.InstallRepository(ctx, RepositoryInput{
-				Repository: repo,
-				Ref:        ref,
-				Paths:      paths,
-				PluginID:   entry.ID,
-				SourceID:   src.ID,
-				AutoUpdate: src.AutoUpdate,
-			})
+			return s.store.InstallRepository(ctx, entry.installSource(src).installInput(entry.ID))
 		}
 	}
 	return InstallResult{}, ErrNotFound
@@ -377,7 +370,7 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 	if err := s.store.Remove(id); err != nil {
 		return err
 	}
-	if s.connections == nil {
+	if !s.isLocalWorkspace() || s.connections == nil {
 		return nil
 	}
 	var errs []error
@@ -440,21 +433,14 @@ func (s *Service) stateMap(ctx context.Context) map[string]storage.PluginStateRe
 }
 
 func (s *Service) enrichInstalledAuth(ctx context.Context, plugin Plugin, loopbackAllowed bool) Plugin {
-	var hasRemoteHTTP bool
-	for _, srv := range plugin.MCPServers {
-		if srv.Transport == string(mcpconfig.TransportStreamableHTTP) && srv.URL != "" {
-			hasRemoteHTTP = true
-			break
-		}
-	}
-	if !hasRemoteHTTP {
+	if _, ok := plugin.oauthMCPServer(); !ok {
 		return plugin
 	}
 	auth := &PluginAuth{
 		Kind:   "mcp_oauth",
 		Status: "available",
 	}
-	if s.connections != nil {
+	if s.isLocalWorkspace() && s.connections != nil {
 		if accounts, err := s.connections.ListAccounts(ctx, plugin.ID); err == nil && len(accounts) > 0 {
 			auth.Connected = true
 			auth.Accounts = accounts
@@ -523,16 +509,9 @@ func pluginFromNative(native integrations.Plugin, state storage.PluginStateRecor
 
 func pluginFromMarketplace(src SourceView, entry MarketplaceEntry) Plugin {
 	displayName := cmp.Or(entry.DisplayName, entry.ID)
-	icon := PluginIcon{Kind: "initials", Value: initialsFor(displayName)}
-	if entry.IconDataURL != "" {
-		kind := "data"
-		if strings.HasPrefix(entry.IconDataURL, "https://") {
-			kind = "url"
-		}
-		icon = PluginIcon{Kind: kind, Value: entry.IconDataURL}
-	}
+	source := entry.installSource(src)
 	var auth *PluginAuth
-	if entry.HasRemoteMCP {
+	if entry.OffersOAuth {
 		auth = &PluginAuth{Kind: "mcp_oauth", Status: "available"}
 	}
 	return Plugin{
@@ -544,22 +523,16 @@ func pluginFromMarketplace(src SourceView, entry MarketplaceEntry) Plugin {
 		Category:         entry.Category,
 		Author:           entry.Author,
 		Homepage:         entry.Homepage,
-		Repository:       cmp.Or(entry.Repository, src.Repository),
+		Keywords:         entry.Keywords,
+		Repository:       cmp.Or(entry.UpstreamRepo, entry.InstallRepo),
 		SuggestedPrompts: entry.SuggestedPrompts,
-		Icon:             icon,
+		Icon:             pluginIconFor(displayName, entry.IconDataURL),
 		IconDataURL:      entry.IconDataURL,
 		Origin:           "marketplace",
 		Execution:        cmp.Or(entry.Execution, "cloud"),
 		Installed:        false,
 		Enabled:          false,
 		Auth:             auth,
-		Source: &Source{
-			ID:         src.ID,
-			Repository: cmp.Or(entry.Repository, src.Repository),
-			Ref:        cmp.Or(entry.Ref, src.Ref),
-			Path:       entry.Path,
-			Commit:     src.CommitSHA,
-			AutoUpdate: src.AutoUpdate,
-		},
+		Source:           &source,
 	}
 }

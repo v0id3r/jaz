@@ -6,7 +6,9 @@ import { use, useEffect, useEffectEvent, useId, useRef, useState } from 'react'
 import { z } from 'zod'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { callMCPAppTool, deepLinkTarget, entrypointKey, mcpAppQuery, mcpEntrypointsQuery } from '@/lib/api/mcp'
+import { useCloudSession } from '@/lib/cloudSession'
 import type { MCPAppEvent, MCPEntrypoint } from '@/lib/api/types'
+import { readMCPAppResult } from '@/lib/mcpApps'
 import { serveFile, type OpenedFile } from '@/lib/mcpAppFiles'
 import { mcpAppHostContext } from '@/lib/mcpAppHost'
 import { mcpAppKeyboard } from '@/lib/mcpAppKeyboard'
@@ -25,6 +27,7 @@ function viewText(content: { type: string; text?: string }[] = []): string {
 // section is instant and finds the app as the user left it; only the active
 // one is visible, and a deep link's path or a new call's input reaches it.
 export function MCPApps() {
+  const { activeWorkspaceId } = useCloudSession()
   const entrypoints = useQuery(mcpEntrypointsQuery).data ?? []
   const { pathname, search: { path, input, settings } } = useRouterState({ select: (state) => state.location })
   const navigate = useNavigate()
@@ -34,7 +37,7 @@ export function MCPApps() {
       const key = entrypointKey(entry)
       const active = !settings && pathname === `/apps/${key}`
       return (
-        <div key={key} className={`absolute inset-x-0 top-[var(--titlebar-height,0px)] bottom-0 bg-bg ${active ? '' : 'invisible'}`}>
+        <div key={`${activeWorkspaceId}:${key}`} className={`absolute inset-x-0 top-[var(--titlebar-height,0px)] bottom-0 bg-bg ${active ? '' : 'invisible'}`}>
           <MCPAppFrame
             app={entry}
             active={active}
@@ -158,7 +161,7 @@ export function MCPAppFrame({ app, active, inline = false, file, call, deepLink,
   // The opening input and result: the agent's call, or a call to the entrypoint.
   const open = useEffectEvent(() => {
     const input = call?.arguments ?? (file ? { file: { name: file.name, resourceUri: file.uri } } : {})
-    const result = call ? Promise.resolve(call.result) : callTool(input)
+    const result = call ? Promise.resolve(readMCPAppResult(call.result)) : callTool(input)
     return { input, result }
   })
 
@@ -215,7 +218,7 @@ export function MCPAppFrame({ app, active, inline = false, file, call, deepLink,
         if (!created.getAppCapabilities()?.experimental?.['jaz/navigation'] || !hostContext(iframe)['jaz/navigation']) {
           void created.sendToolInput({ arguments: input })
         }
-        void result.then((value) => created.sendToolResult(value))
+        void result.then((value) => value && created.sendToolResult(value))
         // The app themes itself as it initializes; two frames let that paint land.
         requestAnimationFrame(() => requestAnimationFrame(() => setReadyFor(html)))
       }

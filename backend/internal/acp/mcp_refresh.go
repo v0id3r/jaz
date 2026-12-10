@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 )
@@ -52,13 +52,11 @@ func supportedMCPRefresh(raw json.RawMessage, policy string) string {
 	return ""
 }
 
-// A changed MCP catalog reaches these agents only through a relaunch that
-// resumes the thread with the fresh server list: upstream Claude replaces the
-// query on a resume whose mcpServers differ, Codex keeps a loaded thread's
-// tool catalog through reloads, and neither offers a live refresh method.
-// Grok updates in place through its own method and never retires here.
-func (m *Manager) retireStaleMCPCatalog(job *jobState, process *agentProcess) {
-	if (job.ACPAgent != AgentCodex && job.ACPAgent != AgentClaude) || process.mcpRefresh != "" || !fullMCPPolicy(process.mcpPolicy) || process.mcpRevision == m.mcpRevision() {
+// An MCP list request acknowledges transport discovery, not the agent's tool
+// inventory. Clients without a session refresh method resume at the next idle
+// turn; an agent on the deferred catalogue searches the live one instead.
+func (m *Manager) retireStaleCatalog(job *jobState, process *agentProcess) {
+	if !process.mcpAttached || process.mcpRefresh != "" || process.mcpRevision == m.mcpRevision() || agentAcceptsDeferredTools(job.ACPAgent, process.mcpPolicy) {
 		return
 	}
 	if !m.subagentsRunning(job) && !m.hasLivePermissionWaiter(job.ID) {
@@ -100,7 +98,7 @@ func (m *Manager) refreshMCPBeforeTurn(ctx context.Context, job *jobState) error
 }
 
 func (m *Manager) grokMCPServers(ctx context.Context, job *jobState, policy string, revision uint64) ([]json.RawMessage, error) {
-	servers, err := enabledHTTPMCPServers(mcpsession.With(ctx, job.ID), m.cfg.MCPStore, policy)
+	servers, err := enabledHTTPMCPServers(mcpsession.With(ctx, job.ID), m.cfg.MCPServers, policy)
 	if err != nil {
 		return nil, err
 	}

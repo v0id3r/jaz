@@ -57,7 +57,7 @@ func TestCodexConfigProcessLifecycle(t *testing.T) {
 	for range 2 {
 		receipt := filepath.Join(t.TempDir(), "receipt")
 		env := map[string]string{"CODEX_HOME": home, "CODEX_CONFIG": `{"custom":"preserved"}`, "JAZ_CODEX_CONFIG_PROBE": "1", "JAZ_CODEX_CONFIG_RECEIPT": receipt}
-		conn, stderr, err := manager.openConn(ctx, AgentCodex, AgentConfig{Command: executable, Args: []string{"-test.run=^TestCodexConfigProcessHelper$"}}, env, t.TempDir(), "")
+		conn, stderr, err := manager.openConn(ctx, AgentCodex, AgentConfig{Command: executable, Args: []string{"-test.run=^TestCodexConfigProcessHelper$"}}, env, t.TempDir(), "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

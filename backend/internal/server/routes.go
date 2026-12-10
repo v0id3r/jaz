@@ -1,49 +1,59 @@
 package server
 
 import (
+	"context"
 	"net/http"
+	"strings"
 
-	"github.com/wins/jaz/backend/internal/api"
-	"github.com/wins/jaz/backend/internal/buildinfo"
-	"github.com/wins/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/api"
+	"github.com/gluonfield/jaz/backend/internal/buildinfo"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
+	mux := workspaceMux{ServeMux: http.NewServeMux(), adapters: make(map[string]bool)}
 	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /.well-known/jaz-server", s.handleServerDiscovery)
 	mux.HandleFunc("GET /v1/auth/check", s.handleAuthCheck)
-	mux.HandleFunc("GET /v1/sessions/", s.handleGetSession)
-	mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("GET /v1/local/file-reveal-proof/{probe}", handleFileRevealProof)
+	mux.handleAdapter("GET /v1/sessions/", s.handleGetSession)
+	mux.HandleFunc("GET /v1/sessions/{session}/assets/{rel...}", s.handleSessionAssetUnauthorized)
+	mux.handleAdapter("POST /v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("POST /v1/sessions/{session}/assets/grant", s.handleGrantSessionAsset)
 	mux.HandleFunc("POST /v1/sessions/{session}/side-chat", s.handleSessionSideChat)
 	mux.HandleFunc("PUT /v1/sessions/{session}/file", s.handleWriteSessionFile)
-	mux.HandleFunc("POST /v1/sessions/", s.handleSessionAction)
+	mux.handleAdapter("POST /v1/sessions/{session}/file/grant", s.handleGrantSessionFile)
+	mux.handleAdapter("POST /v1/sessions/", s.handleSessionAction)
+	s.mountCanonicalThreads(mux)
 	for _, route := range s.Routes {
-		mux.Handle(route.Pattern, route.Handler)
+		if route.WorkspaceAdapter {
+			mux.handleAdapter(route.Pattern, route.Handler.ServeHTTP)
+		} else {
+			mux.Handle(route.Pattern, route.Handler)
+		}
 	}
 	mux.HandleFunc("GET /v1/loops", s.handleListLoops)
 	mux.HandleFunc("POST /v1/loops", s.handleCreateLoop)
 	mux.HandleFunc("/v1/loops/", s.handleLoopAction)
-	mux.HandleFunc("GET /v1/boards", s.handleListBoards)
-	mux.HandleFunc("POST /v1/boards", s.handleCreateBoard)
-	mux.HandleFunc("/v1/boards/", s.handleBoardAction)
-	mux.HandleFunc("GET /v1/widgets", s.handleListWidgets)
-	mux.HandleFunc("/v1/widgets/", s.handleWidgetAction)
 	mux.HandleFunc("GET /v1/onboarding/state", s.handleOnboardingState)
 	mux.HandleFunc("/v1/onboarding", s.handleOnboarding)
 	mux.HandleFunc("/v1/settings/agents", s.handleAgentSettings)
 	mux.HandleFunc("GET /v1/acp/agents", s.handleListACPAgents)
 	mux.HandleFunc("POST /v1/acp/agents/{agent}/prepare", s.handlePrepareACPAgent)
 	mux.HandleFunc("POST /v1/acp/agents/{agent}/auth/login", s.handleStartACPAuthLogin)
-	mux.HandleFunc("GET /v1/acp/agents/antigravity/auth/methods", s.handleAntigravityAuthMethods)
-	mux.HandleFunc("GET /v1/acp/agents/antigravity/auth/cloud-terminal", s.handleAntigravityCloudLogin)
 	mux.HandleFunc("POST /v1/acp/agents/{agent}/auth/disconnect", s.handleDisconnectACPAuth)
 	mux.HandleFunc("GET /v1/acp/auth-logins/", s.handleGetACPAuthLogin)
 	mux.HandleFunc("POST /v1/acp/auth-logins/{id}/input", s.handleACPAuthLoginInput)
-	mux.Handle("GET /v1/search/threads", api.NewThreadSearchHandler(s.Threads))
-	mux.HandleFunc("GET /v1/projects", s.handleListProjects)
-	mux.HandleFunc("POST /v1/projects", s.handleCreateProject)
-	mux.HandleFunc("DELETE /v1/projects", s.handleDeleteProject)
-	mux.HandleFunc("PUT /v1/projects/order", s.handleReorderProjects)
+	searchHandler := api.NewThreadSearchHandler(s.Threads)
+	mux.HandleFunc("GET /v1/search/threads", func(w http.ResponseWriter, r *http.Request) {
+		if s.activeWorkspaceID() != storage.LocalWorkspaceID {
+			writeError(w, http.StatusServiceUnavailable, cloudsync.ErrNotConnected)
+			return
+		}
+		searchHandler.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("GET /v1/filesystem/dirs", s.handleListFilesystemDirs)
 	mux.HandleFunc("GET /v1/workspace/files", s.handleListWorkspaceFiles)
 	mux.HandleFunc("GET /v1/skills", s.handleListSkills)
@@ -73,15 +83,42 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(serverconfig.JazmemMCPPath, s.memoryMCPHandler())
 	mux.Handle(serverconfig.MCPProxyPath, s.mcpProxyHandler())
 	mux.Handle("/jazmem/", http.StripPrefix("/jazmem", s.memoryAPIHandler()))
-	authed := withCORS(withGzip(s.withAuth(mux)), append([]string{serverconfig.ClientBaseURL(s.ServerConfig)}, s.ServerConfig.AllowedOrigins...)...)
+	authed := withCORS(withGzip(s.withAuth(s.withWorkspaceRequests(s.routeWorkspace(mux)))), append([]string{serverconfig.ClientBaseURL(s.ServerConfig)}, s.ServerConfig.AllowedOrigins...)...)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, route := range s.PublicRoutes {
 			if route.Match(r) {
-				route.Handler.ServeHTTP(w, r)
+				s.withWorkspaceRequests(route.Handler).ServeHTTP(w, r)
 				return
 			}
 		}
+		if sessionRef, rel, ok := parseSessionAssetRequest(r); ok {
+			s.handleGrantedSessionAsset(w, r, sessionRef, rel)
+			return
+		}
 		authed.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withWorkspaceRequests(handler http.Handler) http.Handler {
+	workspace, ok := s.Cloud.(interface {
+		WorkspaceRequestContext(context.Context, string) (context.Context, context.CancelFunc, error)
+	})
+	if !ok {
+		return handler
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if strings.HasPrefix(path, "/v1/cloud/") || (!strings.HasPrefix(path, "/v1/") && !strings.HasPrefix(path, "/app-content/")) {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		ctx, release, err := workspace.WorkspaceRequestContext(r.Context(), r.Header.Get(cloudsync.WorkspaceHeader))
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		defer release()
+		handler.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -91,9 +128,26 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Version:      buildinfo.Version(),
 		Commit:       buildinfo.Commit(),
 		AuthRequired: s.AuthKey != "",
-		Capabilities: healthCapabilities{
-			SessionFileRead: true,
-			DeviceProof:     s.Devices != nil && s.Devices.RequireProof(),
+		Capabilities: s.healthCapabilities(),
+	})
+}
+
+func (s *Server) healthCapabilities() healthCapabilities {
+	return healthCapabilities{SessionFileRead: true, DeviceProof: s.Devices != nil && s.Devices.RequireProof()}
+}
+
+func (s *Server) handleServerDiscovery(w http.ResponseWriter, r *http.Request) {
+	auth := "none"
+	if s.AuthKey != "" {
+		auth = "bearer"
+	}
+	writeJSON(w, http.StatusOK, serverDiscoveryResponse{
+		OK:   true,
+		Mode: "local",
+		Auth: auth,
+		Capabilities: discoveryCapabilities{
+			healthCapabilities: s.healthCapabilities(),
+			Pagination:         true, SSEResume: true, CreateWithInitialMessage: true, QueueMutations: true, GitDiff: true, MessageReactions: true,
 		},
 	})
 }
@@ -106,9 +160,27 @@ type healthResponse struct {
 	Capabilities healthCapabilities `json:"capabilities"`
 }
 
+type serverDiscoveryResponse struct {
+	OK           bool                  `json:"ok"`
+	Mode         string                `json:"mode"`
+	Auth         string                `json:"auth"`
+	OIDCLoginURL string                `json:"oidc_login_url,omitempty"`
+	Capabilities discoveryCapabilities `json:"capabilities"`
+}
+
 type healthCapabilities struct {
 	SessionFileRead bool `json:"session_file_read"`
 	// DeviceProof tells clients to authenticate with their device key at the
 	// token endpoint and DPoP proofs instead of a stored device token.
 	DeviceProof bool `json:"device_proof"`
+}
+
+type discoveryCapabilities struct {
+	healthCapabilities
+	Pagination               bool `json:"pagination"`
+	SSEResume                bool `json:"sse_resume"`
+	CreateWithInitialMessage bool `json:"create_with_initial_message"`
+	QueueMutations           bool `json:"queue_mutations"`
+	GitDiff                  bool `json:"git_diff"`
+	MessageReactions         bool `json:"message_reactions"`
 }

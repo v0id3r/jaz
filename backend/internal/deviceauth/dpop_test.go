@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	sqlite "github.com/wins/jaz/backend/internal/storage/sqlite"
+	sqlite "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 const testOrigin = "https://jaz.example"

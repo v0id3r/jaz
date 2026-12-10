@@ -1,12 +1,11 @@
 import { LoaderCircle } from 'lucide-react'
 import { memo } from 'react'
-import type { ACPToolCall } from '@/lib/api/types'
 import { ToolActivityReveal } from '@/components/session/ToolActivityReveal'
 import { ToolCancelButton } from '@/components/session/ToolCancel'
-import { isRunningToolStatus, toolCallCategory, toolCallPresentation } from './toolPresentation'
+import { type DisplayToolCall, isRunningToolStatus, toolCallCategory, toolCallPresentation } from './toolPresentation'
 import { normalized } from './TranscriptUtils'
 
-export function hasInlineShellCommand(call: ACPToolCall): boolean {
+export function hasInlineShellCommand(call: DisplayToolCall): boolean {
   return toolCallCategory(call) === 'command'
 }
 
@@ -22,7 +21,7 @@ export const ShellCommandBlock = memo(function ShellCommandBlock({
   active = false,
   reveal = false,
 }: {
-  call: ACPToolCall
+  call: DisplayToolCall
   active?: boolean
   reveal?: boolean
 }) {

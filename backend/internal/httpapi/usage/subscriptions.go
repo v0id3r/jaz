@@ -4,8 +4,8 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
 )
 
 type subscriptionReader interface {

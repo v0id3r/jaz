@@ -4,6 +4,8 @@ package plugins
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,13 +16,13 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/plugins/manifest"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/skills"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/pkg/integrations"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/plugins/manifest"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/skills"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/pkg/integrations"
 )
 
 var (
@@ -107,6 +109,7 @@ type Plugin struct {
 	Page             *Page             `json:"page,omitempty"`
 	Source           *Source           `json:"source,omitempty"`
 	Warnings         []string          `json:"warnings,omitempty"`
+	mcpAuth          string
 }
 
 type Store struct {
@@ -115,6 +118,7 @@ type Store struct {
 	stateStore   storage.PluginStore
 	reservedIDs  func(string) bool
 	oauthClients func(string) mcpconfig.OAuthConfig
+	workspace    func() string
 	mu           sync.RWMutex
 }
 
@@ -144,13 +148,43 @@ func (s *Store) WithReservedIDs(fn func(string) bool) *Store {
 	return s
 }
 
-func (s *Store) IsEnabled(ctx context.Context, pluginID string) bool {
-	if s == nil || s.stateStore == nil {
-		return true
+func (s *Store) WithWorkspace(fn func() string) *Store {
+	s.workspace = fn
+	return s
+}
+
+func (s *Store) ActiveWorkspaceID() string {
+	if s != nil && s.workspace != nil {
+		if ws := s.workspace(); ws != "" {
+			return ws
+		}
 	}
-	record, ok, err := s.stateStore.GetPluginState(ctx, pluginID)
+	return storage.LocalWorkspaceID
+}
+
+func (s *Store) workspaceDirs() (string, string) {
+	ws := s.ActiveWorkspaceID()
+	if ws == storage.LocalWorkspaceID {
+		return s.dir, s.dataDir
+	}
+	sum := sha256.Sum256([]byte(ws))
+	key := "ws-" + hex.EncodeToString(sum[:8])
+	return filepath.Join(s.dir, ".workspaces", key), filepath.Join(s.dataDir, ".workspaces", key)
+}
+
+func (s *Store) ActivePluginsDir() string {
+	dir, _ := s.workspaceDirs()
+	return dir
+}
+
+func (s *Store) IsEnabled(ctx context.Context, pluginID string) bool {
+	ws := s.ActiveWorkspaceID()
+	if s == nil || s.stateStore == nil {
+		return ws == storage.LocalWorkspaceID
+	}
+	record, ok, err := s.stateStore.GetPluginState(ctx, ws, pluginID)
 	if err != nil || !ok {
-		return true
+		return ws == storage.LocalWorkspaceID
 	}
 	return record.Enabled
 }
@@ -166,7 +200,8 @@ func (s *Store) List() ([]Plugin, error) {
 func (s *Store) ListWithContext(ctx context.Context) ([]Plugin, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	entries, err := os.ReadDir(s.dir)
+	dir, dataDir := s.workspaceDirs()
+	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return []Plugin{}, nil
 	}
@@ -180,7 +215,7 @@ func (s *Store) ListWithContext(ctx context.Context) ([]Plugin, error) {
 			continue
 		}
 		state := states[entry.Name()]
-		plugin, err := readPackage(filepath.Join(s.dir, entry.Name()), s.dataDir, state.Config)
+		plugin, err := readPackage(filepath.Join(dir, entry.Name()), dataDir, state.Config)
 		if err != nil || plugin.ID != entry.Name() {
 			continue
 		}
@@ -199,9 +234,10 @@ func (s *Store) Read(ctx context.Context, id string) (Plugin, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	dir, dataDir := s.workspaceDirs()
 	states := s.loadStates(ctx)
 	state := states[id]
-	plugin, err := readPackage(filepath.Join(s.dir, id), s.dataDir, state.Config)
+	plugin, err := readPackage(filepath.Join(dir, id), dataDir, state.Config)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, manifest.ErrNotPlugin) {
 		return Plugin{}, ErrNotFound
 	}
@@ -225,7 +261,8 @@ func (s *Store) view(ref string) (string, error) {
 	if !ok || !manifest.SafeName(plugin) || !name.MatchString(view) {
 		return "", fmt.Errorf("%w: view %q is not <plugin>/<view>", ErrInvalid, ref)
 	}
-	root, err := os.OpenRoot(s.dir)
+	dir, _ := s.workspaceDirs()
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return "", viewLookupError(ref, err)
 	}
@@ -262,7 +299,7 @@ func (s *Store) loadStates(ctx context.Context) map[string]storage.PluginStateRe
 	if s.stateStore == nil {
 		return out
 	}
-	records, err := s.stateStore.ListPluginStates(ctx)
+	records, err := s.stateStore.ListPluginStates(ctx, s.ActiveWorkspaceID())
 	if err != nil {
 		return out
 	}
@@ -279,11 +316,16 @@ func applyState(plugin Plugin, state storage.PluginStateRecord) Plugin {
 	} else {
 		plugin.Enabled = state.Enabled
 	}
-	if len(state.Config) > 0 {
+	if len(state.Config)+len(plugin.ConfigVariables) > 0 {
 		plugin.ConfigSet = make(map[string]bool, len(state.Config))
-		for key, value := range state.Config {
+		for name, value := range state.Config {
 			if value != "" {
-				plugin.ConfigSet[key] = true
+				plugin.ConfigSet[name] = true
+			}
+		}
+		for _, v := range plugin.ConfigVariables {
+			if v.configured(state.Config) {
+				plugin.ConfigSet[v.Name] = true
 			}
 		}
 	}
@@ -338,6 +380,7 @@ func readPackage(dir, dataDir string, configValues map[string]string) (Plugin, e
 		Installed:        true,
 		Enabled:          true,
 		Warnings:         definition.Warnings,
+		mcpAuth:          definition.MCPAuth,
 	}
 	if definition.Page != nil {
 		plugin.Page = &Page{View: definition.Page.View}
@@ -365,17 +408,8 @@ func readPackage(dir, dataDir string, configValues map[string]string) (Plugin, e
 	if err != nil {
 		return Plugin{}, err
 	}
-	if iconDataURL != "" {
-		plugin.IconDataURL = iconDataURL
-		if strings.HasPrefix(iconDataURL, "https://") {
-			plugin.Icon = PluginIcon{Kind: "url", Value: iconDataURL}
-		} else {
-			plugin.Icon = PluginIcon{Kind: "data", Value: iconDataURL}
-		}
-	}
-	if plugin.Icon.Kind == "" {
-		plugin.Icon = PluginIcon{Kind: "initials", Value: initialsFor(plugin.DisplayName)}
-	}
+	plugin.IconDataURL = iconDataURL
+	plugin.Icon = pluginIconFor(plugin.DisplayName, iconDataURL)
 	servers, variables, mcpWarnings := loadMCP(dir, dataDir, definition, configValues)
 	plugin.Warnings = append(plugin.Warnings, mcpWarnings...)
 	plugin.ConfigVariables = variables

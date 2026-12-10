@@ -7,9 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/gitinfo"
-	"github.com/wins/jaz/backend/internal/pathsafe"
-	"github.com/wins/jaz/backend/internal/worktrees"
+	"github.com/gluonfield/jaz/backend/internal/gitinfo"
+	"github.com/gluonfield/jaz/backend/internal/pathsafe"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/worktrees"
 )
 
 // prepareSessionDir resolves server-side projects, permanent homes and utility
@@ -83,6 +84,33 @@ func (m *Manager) prepareSessionDir(ctx context.Context, req SpawnRequest, cfg A
 	return worktree, repo, nil
 }
 
+// prepareFolders gives a session its further working directories, each on a
+// worktree of its own when asked, named after the session with the folder's
+// position so that it cannot clash with another session's.
+func (m *Manager) prepareFolders(ctx context.Context, folders []Folder, slug string) ([]storage.RuntimeDirectory, error) {
+	if len(folders) == 0 {
+		return nil, nil
+	}
+	workspace, err := m.resolveCwd("")
+	if err != nil {
+		return nil, err
+	}
+	dirs := make([]storage.RuntimeDirectory, 0, len(folders))
+	for i, folder := range folders {
+		if !folder.Worktree {
+			dirs = append(dirs, storage.RuntimeDirectory{Cwd: folder.Path})
+			continue
+		}
+		worktree, repo, err := gitinfo.AddWorktree(ctx, workspace, folder.Path, fmt.Sprintf("%s.%d", slug, i+1), "")
+		if err != nil {
+			return dirs, err
+		}
+		m.log.Info("created worktree", "dir", folder.Path, "worktree", worktree)
+		dirs = append(dirs, storage.RuntimeDirectory{Cwd: worktree, ProjectPath: repo})
+	}
+	return dirs, nil
+}
+
 func (m *Manager) resolveCwd(configured string) (string, error) {
 	cwd := firstNonEmpty(configured, m.cfg.Workspace)
 	if cwd == "" {
@@ -103,31 +131,6 @@ func (m *Manager) resolveCwd(configured string) (string, error) {
 		return "", fmt.Errorf("acp cwd escapes workspace: %s", cwd)
 	}
 	return abs, nil
-}
-
-func (m *Manager) resolveBotWorkspaces(workspaces []string) ([]string, error) {
-	resolved := make([]string, 0, len(workspaces))
-	for _, workspace := range workspaces {
-		var path string
-		var err error
-		if filepath.IsAbs(workspace) {
-			path = filepath.Clean(workspace)
-		} else {
-			path, err = m.resolveCwd(workspace)
-		}
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, fmt.Errorf("bot workspace %q: %w", workspace, err)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("bot workspace %q is not a directory", workspace)
-		}
-		resolved = append(resolved, path)
-	}
-	return resolved, nil
 }
 
 func firstNonEmpty(values ...string) string {

@@ -1,6 +1,7 @@
 package worktrees
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -8,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/gitinfo"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/gitinfo"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Runtime interface {
@@ -27,26 +28,38 @@ type Pruner struct {
 
 type directory struct {
 	worktree Worktree
+	// owner is the session the worktree is named after, when it is listed.
+	owner    *storage.Session
 	sessions []storage.Session
 }
 
 func (p Pruner) Prune(ctx context.Context) error {
+	return p.prune(ctx, "")
+}
+
+func (p Pruner) PruneThread(ctx context.Context, owner string) error {
+	return p.prune(ctx, owner)
+}
+
+func (p Pruner) prune(ctx context.Context, owner string) error {
 	groups, err := managedDirectories(p.Store, p.Workspace)
 	if err != nil {
 		return err
 	}
 	for _, item := range groups {
+		if owner != "" && (item.owner == nil || item.owner.ID != owner) {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := os.Stat(item.worktree.Cwd); err != nil {
-			if !os.IsNotExist(err) {
-				p.Log.Warn("stat worktree failed", "path", item.worktree.Cwd, "error", err)
-			}
-			continue
-		}
 		if !slices.ContainsFunc(item.sessions, retained) {
-			p.remove(ctx, item)
+			if err := p.remove(ctx, item); err != nil {
+				if owner != "" {
+					return err
+				}
+				p.Log.Warn("remove worktree failed", "path", item.worktree.Cwd, "error", err)
+			}
 		}
 	}
 	return nil
@@ -60,28 +73,32 @@ func managedDirectories(store sessionReader, workspace string) (map[string]*dire
 			return nil, err
 		}
 		for _, session := range sessions {
-			worktree, ok := Managed(workspace, session)
-			if !ok {
-				continue
+			for _, worktree := range All(workspace, session) {
+				item := groups[worktree.Cwd]
+				if item == nil {
+					item = &directory{worktree: worktree}
+					groups[worktree.Cwd] = item
+				}
+				if worktree.Branch == "jaz/"+filepath.Base(worktree.Cwd) {
+					item.worktree, item.owner = worktree, &session
+				}
+				item.sessions = append(item.sessions, session)
 			}
-			item := groups[worktree.Cwd]
-			if item == nil {
-				item = &directory{worktree: worktree}
-				groups[worktree.Cwd] = item
-			}
-			item.sessions = append(item.sessions, session)
 		}
 	}
 	return groups, nil
 }
 
 func retained(session storage.Session) bool {
+	if session.SourceType == storage.SourceSwarmWorker && session.SourceID == "" && session.Status != storage.StatusError {
+		return true
+	}
 	return !session.Archived || session.Pinned || session.Status == storage.StatusRunning ||
 		session.Turn != nil || len(session.QueuedMessages) != 0 ||
-		session.PendingSteer != nil || (session.SourceType != "" && session.SourceType != storage.SourceBotWorker)
+		session.PendingSteer != nil || (session.SourceType != "" && session.SourceType != storage.SourceBotWorker && session.SourceType != storage.SourceSwarmWorker)
 }
 
-func (p Pruner) remove(ctx context.Context, item *directory) {
+func (p Pruner) remove(ctx context.Context, item *directory) error {
 	ids := make([]string, 0, len(item.sessions))
 	for _, session := range item.sessions {
 		ids = append(ids, session.ID)
@@ -102,34 +119,27 @@ func (p Pruner) remove(ctx context.Context, item *directory) {
 				return nil
 			}
 		}
-		branch := "jaz/" + filepath.Base(item.worktree.Cwd)
-		for _, session := range currentItem.sessions {
-			if branch != "jaz/"+session.Slug {
-				continue
-			}
-			owner, _ := Managed(p.Workspace, session)
-			if err := gitinfo.CheckWorktree(ctx, owner.Cwd, owner.ProjectPath); err != nil {
-				return err
-			}
-			message := strings.TrimSpace(session.Title)
-			if message == "" {
-				message = "jaz session changes"
-			}
-			if err := gitinfo.RemoveManagedWorktree(ctx, item.worktree.Cwd, branch, message); err != nil {
-				return err
-			}
-			p.Log.Info("removed worktree", "session", session.ID, "path", item.worktree.Cwd)
+		owner, worktree := currentItem.owner, currentItem.worktree
+		if owner == nil {
 			return nil
 		}
+		if _, err := os.Stat(worktree.Cwd); os.IsNotExist(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := gitinfo.CheckWorktree(ctx, worktree.Cwd, worktree.ProjectPath); err != nil {
+			return err
+		}
+		message := cmp.Or(strings.TrimSpace(owner.Title), "jaz session changes")
+		if err := gitinfo.RemoveManagedWorktree(ctx, worktree.Cwd, worktree.Branch, message); err != nil {
+			return err
+		}
+		p.Log.Info("removed worktree", "session", owner.ID, "path", worktree.Cwd)
 		return nil
 	}
-	var err error
 	if p.Runtime == nil {
-		err = remove()
-	} else {
-		err = p.Runtime.WithStoppedSessions(ids, remove)
+		return remove()
 	}
-	if err != nil {
-		p.Log.Warn("remove worktree failed", "path", item.worktree.Cwd, "error", err)
-	}
+	return p.Runtime.WithStoppedSessions(ids, remove)
 }

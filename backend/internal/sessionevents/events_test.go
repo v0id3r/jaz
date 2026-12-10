@@ -12,7 +12,7 @@ func TestNormalizeArtifactPayloadClearsStorageContent(t *testing.T) {
 		Type:    TypeArtifact,
 		Content: `{"title":"Map","widget_code":"<svg></svg>","artifact_type":"svg"}`,
 	}
-	event.NormalizePayload()
+	NormalizeStoredPayload(&event)
 	if event.Artifact == nil || event.Artifact.Artifact.Title != "Map" {
 		t.Fatalf("artifact = %#v", event.Artifact)
 	}
@@ -30,7 +30,7 @@ func TestArtifactStorageContentDoesNotIncludeDebugSize(t *testing.T) {
 			ArtifactType: "svg",
 		}},
 	}
-	content := event.StorageContent()
+	content := StoredPayload(event)
 	if strings.Contains(content, "bytes") {
 		t.Fatalf("artifact storage content must not include debug size: %s", content)
 	}
@@ -46,8 +46,8 @@ func TestSideChatStorageContentRoundTripsPayload(t *testing.T) {
 		},
 	}
 
-	stored := Event{Type: TypeSideChatMessage, Content: event.StorageContent()}
-	stored.NormalizePayload()
+	stored := Event{Type: TypeSideChatMessage, Content: StoredPayload(event)}
+	NormalizeStoredPayload(&stored)
 
 	if stored.Content != "" || stored.SideChat == nil {
 		t.Fatalf("stored side chat = %#v", stored)
@@ -73,19 +73,16 @@ func TestACPEventSlimForStorageDropsRepeatedMetadata(t *testing.T) {
 		},
 	}
 
-	slim := event.SlimForStorage()
+	slim := slimACPForStorage(event)
 
-	if !(&Event{Type: "acp", ACP: event}).NeedsStorageSlimming() {
-		t.Fatal("repeated metadata was not recognized as storage debt")
-	}
 	if slim.Title != "" || slim.ModelProvider != "" || slim.Model != "" || slim.ReasoningEffort != "" {
 		t.Fatalf("slim metadata = %#v", slim)
 	}
 	if slim.Slug != event.Slug || slim.Agent != event.Agent || slim.SessionID != event.SessionID {
 		t.Fatalf("slim identity = %#v", slim)
 	}
-	if (&Event{Type: "acp", ACP: slim}).NeedsStorageSlimming() {
-		t.Fatalf("slim event still reports storage debt: %#v", slim)
+	if len(slim.Modes.AvailableModes) != 0 {
+		t.Fatalf("slim event kept the mode catalogue: %#v", slim)
 	}
 }
 
@@ -141,5 +138,30 @@ func expectBusEvent(t *testing.T, ch <-chan Event, content string) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for event")
+	}
+}
+
+func TestBusWatchCoalescesWithoutDisconnecting(t *testing.T) {
+	bus := New()
+	changes := bus.Watch(t.Context(), "thread", TypeSession)
+	for range 80 {
+		bus.Publish(Event{SessionID: "thread", Type: TypeSession})
+	}
+	if _, ok := <-changes; !ok {
+		t.Fatal("state watcher disconnected during a burst")
+	}
+	select {
+	case <-changes:
+		t.Fatal("state watcher retained a redundant signal")
+	default:
+	}
+	bus.Publish(Event{SessionID: "thread", Type: TypeSession})
+	select {
+	case _, ok := <-changes:
+		if !ok {
+			t.Fatal("state watcher closed")
+		}
+	default:
+		t.Fatal("state watcher missed the next change")
 	}
 }

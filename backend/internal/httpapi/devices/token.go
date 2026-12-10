@@ -5,8 +5,8 @@ import (
 	"mime"
 	"net/http"
 
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
 )
 
 // RequestProof reads the single DPoP proof of a request from its header or,

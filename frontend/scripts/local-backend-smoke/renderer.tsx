@@ -3,13 +3,18 @@ import { createRoot } from 'react-dom/client'
 import { onlineManager, QueryClientProvider } from '@tanstack/react-query'
 import { ReconnectingBanner } from '@/components/launch/LaunchScreen'
 import { Composer } from '@/components/session/Composer'
+import { SidebarWorkspaceSwitcher } from '@/components/sidebar/SidebarWorkspaceSwitcher'
 import { installFileDropGuard } from '@/components/ui/FileDrop'
 import { ToastProvider } from '@/components/ui/toast'
 import { apiBaseUrl, apiEmbeddedGetUrl, apiEventSourceUrl, apiUrl, get, post, setApiBaseUrl } from '@/lib/api/client'
+import { openEventStream } from '@/lib/api/eventStream'
+import { projectsQuery } from '@/lib/api/projects'
+import { openCanonicalThreadEvents } from '@/lib/api/sse'
+import { currentCloudAccount, switchWorkspace } from '@/lib/cloudAccount'
 import { backendTransportUrl } from '@/lib/clientRuntime'
 import { connectRemote, useConnection } from '@/lib/connection'
 import { readHealth } from '@/lib/connectionProbe'
-import { sessionMessagesQuery } from '@/lib/api/sessions'
+import { sessionMessagesQuery, sidebarSessionsQuery } from '@/lib/api/sessions'
 import { queryClient } from '@/lib/query/queryClient'
 import { submitNewSession } from '@/routes/-newSessionSubmission'
 import { LOCAL_BACKEND_URL } from '@shared/localBackend'
@@ -24,6 +29,7 @@ queryClient.mount()
 createRoot(document.body).render(createElement(Status))
 installFileDropGuard()
 let submission: Promise<string> | undefined
+let stalledReads: Promise<string[]> | undefined
 Object.assign(window, {
   fixture: {
     showComposer: () => {
@@ -61,6 +67,24 @@ Object.assign(window, {
     post,
     apiUrl,
     apiBaseUrl,
+    switchWorkspace,
+    showWorkspaceSwitcher: () => {
+      const element = document.body.appendChild(document.createElement('div'))
+      createRoot(element).render(createElement(QueryClientProvider, { client: queryClient },
+        createElement(ToastProvider, null, createElement(SidebarWorkspaceSwitcher)),
+      ))
+    },
+    currentWorkspace: () => currentCloudAccount().activeWorkspaceId,
+    projects: () => queryClient.fetchQuery(projectsQuery),
+    sidebar: () => queryClient.fetchQuery(sidebarSessionsQuery),
+    cloudReads: () => stalledReads,
+    startCloudReads: () => {
+      openEventStream('/v1/bots/events', {})
+      openCanonicalThreadEvents('cloud-thread', 0, () => {})
+      stalledReads = Promise.all(Array.from({ length: 6 }, (_, slot) =>
+        get('/v1/spaces?slot=' + slot).then(() => 'completed', (error: Error) => error.name),
+      ))
+    },
     backendTransportUrl,
     embedded: () => apiEmbeddedGetUrl('/fixture/image'),
     stream: () => new Promise((resolve, reject) => {

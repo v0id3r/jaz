@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	sqlite "github.com/wins/jaz/backend/internal/storage/sqlite"
+	sqlite "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestPairingProofIsSingleUseAndTicketsExpire(t *testing.T) {

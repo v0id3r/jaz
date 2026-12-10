@@ -14,46 +14,55 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/acpadapter"
+	"github.com/gluonfield/jaz/backend/internal/agent"
+	"github.com/gluonfield/jaz/backend/internal/app"
+	appscore "github.com/gluonfield/jaz/backend/internal/apps"
+	"github.com/gluonfield/jaz/backend/internal/boards"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/browsercontrol"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/computercontrol"
+	configloader "github.com/gluonfield/jaz/backend/internal/config"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	slackconnector "github.com/gluonfield/jaz/backend/internal/connectors/slack"
+	"github.com/gluonfield/jaz/backend/internal/coordinator"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/gitjail"
+	boardsapi "github.com/gluonfield/jaz/backend/internal/httpapi/boards"
+	botsapi "github.com/gluonfield/jaz/backend/internal/httpapi/bots"
+	hooksapi "github.com/gluonfield/jaz/backend/internal/httpapi/hooks"
+	swarmapi "github.com/gluonfield/jaz/backend/internal/httpapi/swarm"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/integrationingest"
+	"github.com/gluonfield/jaz/backend/internal/jaztools"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/m365copilot"
+	"github.com/gluonfield/jaz/backend/internal/managedtool"
+	mcpruntime "github.com/gluonfield/jaz/backend/internal/mcp"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/memoryservice"
+	"github.com/gluonfield/jaz/backend/internal/mesh"
+	"github.com/gluonfield/jaz/backend/internal/modelcatalog"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projectoverview"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/runtimeauth"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/swarm"
+	"github.com/gluonfield/jaz/backend/internal/terminal"
+	"github.com/gluonfield/jaz/backend/internal/threads"
+	exectool "github.com/gluonfield/jaz/backend/internal/tools/exec"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
+	"github.com/gluonfield/jaz/backend/internal/voice"
 	"github.com/gluonfield/jazmem/pkg/jazmem"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/acpadapter"
-	"github.com/wins/jaz/backend/internal/agent"
-	"github.com/wins/jaz/backend/internal/app"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/browsercontrol"
-	"github.com/wins/jaz/backend/internal/computercontrol"
-	configloader "github.com/wins/jaz/backend/internal/config"
-	"github.com/wins/jaz/backend/internal/connections"
-	slackconnector "github.com/wins/jaz/backend/internal/connectors/slack"
-	"github.com/wins/jaz/backend/internal/coordinator"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/gitjail"
-	botsapi "github.com/wins/jaz/backend/internal/httpapi/bots"
-	hooksapi "github.com/wins/jaz/backend/internal/httpapi/hooks"
-	"github.com/wins/jaz/backend/internal/integrationingest"
-	"github.com/wins/jaz/backend/internal/jaztools"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/m365copilot"
-	"github.com/wins/jaz/backend/internal/managedtool"
-	mcpruntime "github.com/wins/jaz/backend/internal/mcp"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/memoryservice"
-	"github.com/wins/jaz/backend/internal/mesh"
-	"github.com/wins/jaz/backend/internal/modelcatalog"
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/runtimeauth"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/terminal"
-	"github.com/wins/jaz/backend/internal/threads"
-	exectool "github.com/wins/jaz/backend/internal/tools/exec"
-	"github.com/wins/jaz/backend/internal/visualize"
-	"github.com/wins/jaz/backend/internal/voice"
-	"github.com/wins/jaz/backend/internal/widgets"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
 )
@@ -88,6 +97,8 @@ func serveOptions(args []string) []fx.Option {
 			app.NewACPAgentCatalog,
 			app.NewRuntimeLayout,
 			app.NewStore,
+			cloudsync.New,
+			projects.New,
 			app.NewRuntimeAuthKey,
 			app.NewWorkspace,
 			app.NewMemory,
@@ -116,8 +127,9 @@ func serveOptions(args []string) []fx.Option {
 			fx.Annotate(visualize.NewService, fx.From(new(*sqlitestore.Store), new(*sqlitestore.Store), new(*sessionevents.Bus))),
 			jaztools.New,
 			terminal.New,
-			app.NewACPMCPServerReader,
+			app.NewACPMCPServers,
 			exectool.NewCommandManager,
+			app.NewInstructionsStore,
 			app.NewPromptBuilder,
 			app.NewACPAgentConfigSource,
 			app.NewACPAdapterManager,
@@ -129,8 +141,11 @@ func serveOptions(args []string) []fx.Option {
 			sessionlock.New,
 			sessionevents.New,
 			app.NewThreadService,
-			app.NewWidgetService,
-			app.NewWidgetSessionPublisher,
+			app.NewSwarmRuntime,
+			fx.Annotate(swarm.New, fx.From(new(*sqlitestore.Store), new(*sqlitestore.Store))),
+			swarmapi.NewHandler,
+			app.NewBoardService,
+			app.NewBoardSessionPublisher,
 			app.NewToolRegistry,
 			computercontrol.NewDesktopBackend,
 			app.NewComputerSettingsHandler,
@@ -153,6 +168,7 @@ func serveOptions(args []string) []fx.Option {
 			app.ConfigureComputerTools,
 			app.CloseComputerBackend,
 			app.ConfigureBrowserTools,
+			app.ConfigureVaultTools,
 			app.CloseBrowserBackend,
 			app.StartMemoryScheduler,
 			app.StartSourceProjectionWorker,
@@ -160,6 +176,8 @@ func serveOptions(args []string) []fx.Option {
 			app.StartGmailSync,
 			app.StartModelCatalogWarmup,
 			app.DeclareMCPServers,
+			app.StartCloudSync,
+			app.MigrateLegacyProjects,
 			startServer,
 		),
 	}
@@ -280,13 +298,18 @@ func startServer(
 	a *agent.Agent,
 	layout runtimefiles.Layout,
 	store *sqlitestore.Store,
+	cloud *cloudsync.Service,
+	localProjects *projects.Service,
+	bridge *app.MachineBridgeSupervisor,
 	manager *acp.Manager,
 	adapters *acpadapter.Manager,
 	managedTools *managedtool.Manager,
 	msCopilot *m365copilot.AuthService,
 	locks *sessionlock.Locks,
 	events *sessionevents.Bus,
+	inst instructions.Store,
 	prompts *coordinator.Builder,
+	installed *plugins.Store,
 	mcpManager *mcpruntime.Manager,
 	workspace app.Workspace,
 	stt voice.STT,
@@ -298,17 +321,21 @@ func startServer(
 	cfg app.Config,
 	catalog acp.AgentCatalog,
 	serverConfig serverconfig.Config,
-	widgetService *widgets.Service,
-	widgetPublisher *widgets.SessionPublisher,
+	boardService *boards.Service,
+	boardPublisher *boards.SessionPublisher,
 	memory *memoryservice.Service,
 	sourceProjectionQueue app.SourceProjectionQueue,
 	memorySourceQueue app.MemorySourceQueue,
 	jazTools *jaztools.Service,
+	appsService *appscore.Service,
 	terminals *terminal.Manager,
-	threadService *threads.Service,
 	deviceAuth *deviceauth.Service,
+	threadService *threads.Service,
+	swarmService *swarm.Service,
+	swarmHandler *swarmapi.Handler,
 	runtimeAuthKey app.RuntimeAuthKey,
 	routes server.Routes,
+	threadRoutes server.ThreadRoutes,
 	publicRoutes server.PublicRoutes,
 	recordObservers *integrationingest.Observers,
 	ingestWriter integrationingest.MaterializingWriter,
@@ -322,7 +349,10 @@ func startServer(
 	handler := &server.Server{
 		Agent:                 a,
 		Store:                 store,
+		Cloud:                 cloud,
+		Projects:              localProjects,
 		Routes:                routes,
+		ThreadRoutes:          threadRoutes,
 		PublicRoutes:          publicRoutes,
 		ACP:                   manager,
 		ACPAdapters:           adapters,
@@ -340,7 +370,9 @@ func startServer(
 		AgentCatalog:          catalog,
 		AuthKey:               authKey,
 		ServerConfig:          serverConfig,
+		Instructions:          inst,
 		Prompts:               prompts,
+		PluginsDir:            installed.ActivePluginsDir,
 		Root:                  store.RootDir(),
 		Workspace:             string(workspace),
 		Log:                   logger.WithPrefix("server"),
@@ -362,33 +394,54 @@ func startServer(
 	loopMemoryPaths := loops.NewMemoryPaths(loops.AutomationsDir(store.RootDir()))
 	loopService := loops.NewService(store, loopRunner, logger,
 		loops.WithMemoryPaths(loopMemoryPaths),
-		// Board assignment is the widget enablement: no boards, no section.
-		loops.WithPromptExtras(bots.RoutineInstructions(store), widgetService.LoopPromptExtra),
-		loops.WithArtifactSurface(widgetService.LoopArtifactSurface),
-		loops.WithRunCheck(widgetService.RequireRunPublished),
+		// Board assignment is what gives a loop its board app: no boards, no section.
+		loops.WithArtifactSurface(boardService.LoopArtifactSurface),
+		loops.WithRunCheck(boardService.RequireRunPublished),
 		loops.WithModelCheck(loopRunner.CheckModel),
+		loops.WithWorkspace(cloud.ActiveWorkspaceID),
+		loops.WithProjects(localProjects),
 	)
-	botService := bots.NewService(store, layout.Bots, manager, handler, handler, loopService, events, logger)
+	loopService.Changed = localProjects.Changed
+	manager.ProjectOf = localProjects.ProjectOf
+	if bridge != nil {
+		localProjects.CloudFolders = bridge.ProjectFolders
+	}
+	botService := bots.NewService(store, layout.Bots, inst, manager, handler, handler, loopService, events, logger).WithWorkspace(cloud.ActiveWorkspaceID)
 	loopService.Notice = botService.Notice
 	mcpManager.AppVisible = botService.AppVisible
 	jazTools.SetLoops(loopService,
-		loops.WithBoards(widgetService.LoopBoards()),
+		loops.WithBoards(boardService.LoopBoards()),
 		loops.WithAgentNames(manager.Agents),
 		loops.WithEvents(store, events),
 		loops.WithOwner(botService.RoutineOwner),
 		loops.WithScope(botService.BotOf),
 	)
 	jazTools.SetBots(bots.NewMCPTools(botService))
+	jazTools.SetApps(appsService)
+	boardService.WithApps(appsService)
+	handler.Routes = append(handler.Routes, app.BoardRoutes(boardsapi.NewHandler(boardService, loopService, cloud))...)
 	handler.Routes = append(handler.Routes, app.BotRoutes(botsapi.NewHandler(botService, events))...)
+	handler.Routes = append(handler.Routes, app.ProjectOverviewRoutes(&projectoverview.Service{
+		Projects: localProjects,
+		Store:    store,
+		Bots:     botService,
+		Routines: loopService,
+		Apps:     appsService,
+		Live:     manager,
+		Events:   events,
+	})...)
 	handler.PublicRoutes = append(handler.PublicRoutes, app.HookRoute(hooksapi.NewHandler(loopService)))
 	handler.RoutineOwner = botService.RoutineOwner
 	recordObservers.Add(loopService.HandleIncoming)
 	jazTools.SetThreads(threadService)
+	jazTools.SetSwarm(swarmService, manager)
+	handler.ThreadRoutes = append(handler.ThreadRoutes, app.SwarmRoutes(swarmHandler)...)
+	jazTools.SetProjects(&projects.MCPTools{Projects: localProjects, Sessions: store, Cloud: cloud})
 	jazTools.SetAgents(manager)
 	handler.Loops = loopService
-	handler.Widgets = widgetService
+	handler.Boards = boardService
 	manager.PublishWidget = func(req acp.WidgetPublishRequest) (acp.WidgetPublishResult, error) {
-		widget, warnings, err := widgetPublisher.PublishForSession(req.SessionID, widgets.PublishInput{
+		published, err := boardPublisher.PublishForSession(context.Background(), req.SessionID, boards.PublishInput{
 			Title:    req.Title,
 			SizeHint: req.SizeHint,
 			HTML:     req.HTML,
@@ -397,11 +450,11 @@ func startServer(
 			return acp.WidgetPublishResult{}, err
 		}
 		return acp.WidgetPublishResult{
-			WidgetID: widget.ID,
-			Title:    widget.Title,
-			Version:  widget.CurrentVersion,
-			SizeHint: widget.SizeHint,
-			Warnings: warnings,
+			WidgetID: published.App.ID,
+			Title:    published.App.Title,
+			Version:  published.App.CurrentVersion,
+			SizeHint: published.SizeHint,
+			Warnings: published.Warnings,
 		}, nil
 	}
 	manager.TurnEnding = botService.TurnEnding
@@ -436,6 +489,9 @@ func startServer(
 			if err := loopService.EnsureMemoryPaths(); err != nil {
 				return err
 			}
+			if err := boardService.AdoptLegacyHTML(ctx); err != nil {
+				logger.WithPrefix("boards").Warn("converting board tiles to apps failed", "error", err)
+			}
 			// Events and webhooks can arrive before the scheduler's first tick.
 			if err := loopService.GuardAway(); err != nil {
 				logger.WithPrefix("loops").Error("away guard failed", "error", err)
@@ -453,14 +509,13 @@ func startServer(
 					fmt.Fprintln(os.Stderr, "serve:", err)
 				}
 			}()
+			handler.WarmSlowACPAuth()
 			if err := botService.Declare(ctx, cfg.Bots); err != nil {
 				_ = listener.Close()
 				_ = srv.Close()
 				manager.Close()
 				return err
 			}
-			// Without an agent to run on, as before setup, Jaz tries again at
-			// the next start.
 			if err := botService.EnsureMain(ctx); err != nil {
 				logger.WithPrefix("bots").Error("creating the main bot failed", "error", err)
 			}
@@ -513,12 +568,13 @@ func startServer(
 			return stopHTTPServer(ctx, srv)
 		},
 	})
-	app.StartMCPManager(lc, mcpManager, manager, logger)
+	app.StartMCPManager(lc, mcpManager, manager)
 	app.StartBotTaskWatch(lc, botService, recovered)
 	app.StartSessionRecovery(lc, store, handler, locks, events, logger, func(context.Context) error {
 		defer close(recovered)
 		return errors.Join(handler.ResumeQueuedTurns(), botService.WatchAll())
 	})
+	app.StartSwarm(lc, swarmService, handler.NotifyQueuedThread)
 	return nil
 }
 

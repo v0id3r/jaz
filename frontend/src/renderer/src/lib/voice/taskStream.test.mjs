@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { VoiceTaskStream } from './taskStream'
 import disk from './testdata/disk-answer.json'
+import voiceTailGolden from '../../../../../../protocol/testdata/voice-tail.json'
 
 const deferred = () => {
   let resolve
@@ -272,9 +273,10 @@ describe('voice consumes the existing agent event stream', () => {
     expect(f.reads()).toBe(reads)
     f.emit(terminal)
     f.emit(final)
+    await tick()
     expect(f.sent.filter((item) => item.speak).map((item) => item.text).join('')).toBe(final.content)
     expect(f.states.at(-1).activity).toBe(null)
-    expect(f.reads()).toBe(reads)
+    expect(f.reads()).toBe(reads + 1)
     f.stream.stop()
     expect(f.closed()).toBe(true)
   })
@@ -339,6 +341,7 @@ describe('voice consumes the existing agent event stream', () => {
     const spoken = f.sent.filter((item) => item.speak).map((item) => item.text).join('')
     expect(spoken).toContain('cancelled')
     expect(spoken).not.toContain('incomplete')
+    expect(f.sent.some((item) => item.text.includes('incomplete'))).toBe(false)
     expect(spoken).not.toContain('private')
     expect(spoken).not.toContain('child answer')
     f.stream.stop()
@@ -437,5 +440,431 @@ describe('voice consumes the existing agent event stream', () => {
       room_message: { speaker: 'bot', bot_id: disk.session.id, name: 'Lead Generator', text: 'One deal: Park Place, at Lead.' } })
     expect(f.sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['One deal: Park Place, at Lead.'])
     f.stream.stop()
+  })
+
+  test('idle SSE reconnect and active-call window shifts never emit spurious context appends', async () => {
+    const f = fixture()
+    const callId = disk.messages[0].blocks.find((block) => block.type === 'voice_context').id
+    const base = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'idle', source_type: 'bot', title: 'Prime' },
+      acp_state: 'idle',
+      events: [
+        { seq: 10, session_id: disk.session.id, type: 'voice_message', at: '2026-11-29T10:00:00Z',
+          voice: { id: 'old-u', call_id: 'prior-call', role: 'user', text: 'Earlier question', at: '2026-11-29T10:00:00Z' } },
+        { seq: 11, session_id: disk.session.id, type: 'voice_message', at: '2026-11-29T10:00:01Z',
+          voice: { id: 'active-u', call_id: callId, role: 'user', text: 'Current call utterance', at: '2026-11-29T10:00:01Z' } },
+      ],
+      latest_event_seq: 11,
+    }
+    f.setRead(async () => structuredClone(base))
+    await f.stream.context()
+    f.stream.start()
+    const readsAfterStart = f.reads()
+    // Initial SSE open does not trigger a redundant refresh.
+    f.connect(true)
+    await tick()
+    expect(f.reads()).toBe(readsAfterStart)
+    expect(f.sent).toEqual([])
+
+    // Simulate an SSE drop + reconnect where active-call voice rows evicted the prior call's row from the paged window.
+    f.setRead(async () => ({
+      ...structuredClone(base),
+      events: [
+        { seq: 11, session_id: disk.session.id, type: 'voice_message', at: '2026-11-29T10:00:01Z',
+          voice: { id: 'active-u', call_id: callId, role: 'user', text: 'Current call utterance', at: '2026-11-29T10:00:01Z' } },
+      ],
+      latest_event_seq: 12,
+    }))
+    f.connect(false)
+    f.connect(true)
+    await f.stream.refresh()
+    expect(f.sent).toEqual([])
+    f.stream.stop()
+  })
+
+  test('reads canonical SSE replies and refreshes on user_message', async () => {
+    const f = fixture()
+    const base = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'running', source_type: '' },
+      acp_state: 'running',
+      messages: [disk.messages[0]],
+      events: [],
+      latest_event_seq: 10,
+    }
+    f.setRead(async () => structuredClone(base))
+    await f.stream.context()
+    f.stream.start()
+    f.stream.follow(f.task())
+    await f.stream.refresh()
+
+    const readsBeforeUser = f.reads()
+    f.emit({ seq: 11, session_id: disk.session.id, type: 'user_message', at: disk.messages[0].created_at })
+    await tick()
+    expect(f.reads()).toBeGreaterThan(readsBeforeUser)
+
+    f.emit({
+      seq: 12,
+      session_id: disk.session.id,
+      type: 'acp_message',
+      at: '2026-11-29T10:05:02Z',
+      content: 'Cloud reply: 3 open PRs.',
+      projection_key: 'acp_text:cloud:reply',
+      projection_op: 'append',
+      acp: { id: disk.session.id, state: 'running' },
+    })
+    await delay(250)
+    f.emit({
+      seq: 13,
+      session_id: disk.session.id,
+      type: 'acp',
+      at: '2026-11-29T10:05:03Z',
+      acp: { id: disk.session.id, state: 'idle' },
+    })
+
+    const spoken = f.sent.filter((item) => item.speak).map((item) => item.text)
+    expect(spoken).toEqual(['Cloud reply: 3 open PRs.'])
+    f.stream.stop()
+  })
+
+  test('delivers unsent final assistant tail when Cloud completed snapshot flushes assistant_delta into messages', async () => {
+    const f = fixture()
+    const running = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'running', source_type: '' },
+      acp_state: 'running',
+      messages: [disk.messages[0]],
+      events: [],
+      latest_event_seq: 10,
+    }
+    const completed = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'idle', source_type: '' },
+      acp_state: 'idle',
+      messages: [
+        disk.messages[0],
+        { seq: 14, role: 'assistant', content: 'Checked staging. Fixed the steer bug.', blocks: [], created_at: '2026-11-29T10:05:05Z' },
+      ],
+      events: [
+        { seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } },
+      ],
+      latest_event_seq: 15,
+    }
+    f.setRead(async () => structuredClone(running))
+    await f.stream.context()
+    f.stream.start()
+    f.stream.follow(f.task())
+    await f.stream.refresh()
+
+    f.emit({
+      seq: 12,
+      session_id: disk.session.id,
+      type: 'acp_message',
+      at: '2026-11-29T10:05:02Z',
+      content: 'Checked staging. ',
+      projection_key: 'acp_text:cloud:reply',
+      projection_op: 'append',
+      acp: { id: disk.session.id, state: 'running' },
+    })
+    await delay(250)
+
+    f.setRead(async () => structuredClone(completed))
+    f.emit({ seq: 15, session_id: disk.session.id, type: 'session', at: '2026-11-29T10:05:05Z' })
+    await f.stream.refresh()
+
+    const spoken = f.sent.filter((item) => item.speak).map((item) => item.text)
+    expect(spoken).toEqual(['Checked staging. ', 'Fixed the steer bug.'])
+    f.stream.stop()
+  })
+
+  test('does not duplicate multi-run Local acp_message turns when messages concatenates both runs', async () => {
+    const f = fixture()
+    const completed = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'idle', source_type: '' },
+      acp_state: 'idle',
+      messages: [
+        disk.messages[0],
+        { seq: 14, role: 'assistant', content: 'Checking files. Done.', blocks: [], created_at: '2026-11-29T10:05:05Z' },
+      ],
+      events: [
+        { seq: 11, session_id: disk.session.id, type: 'acp_message', at: '2026-11-29T10:05:02Z', projection_key: 'acp_text:run1', content: 'Checking files. ' },
+        { seq: 12, session_id: disk.session.id, type: 'acp_message', at: '2026-11-29T10:05:04Z', projection_key: 'acp_text:run2', content: 'Done.' },
+        { seq: 13, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } },
+      ],
+      latest_event_seq: 13,
+    }
+    f.setRead(async () => ({ ...structuredClone(disk), session: { ...disk.session, status: 'running', source_type: '' }, messages: [disk.messages[0]], events: [], latest_event_seq: 10 }))
+    await f.stream.context()
+    f.stream.start()
+    f.stream.follow(f.task())
+    await f.stream.refresh()
+
+    f.emit(completed.events[0])
+    f.emit(completed.events[1])
+    await delay(250)
+
+    f.setRead(async () => structuredClone(completed))
+    f.emit({ seq: 14, session_id: disk.session.id, type: 'session', at: '2026-11-29T10:05:05Z' })
+    await f.stream.refresh()
+
+    const spoken = f.sent.filter((item) => item.speak).map((item) => item.text)
+    expect(spoken).toEqual(['Checking files. ', 'Done.'])
+    f.stream.stop()
+  })
+
+  test('reconciles multi-run Cloud turns flushed into messages without duplicating already-spoken runs', async () => {
+    for (const scenario of [
+      { name: 'partial second run', written: 'Checking staging.\n\nFixed the steer bug.', emitted: ['Checking staging.', 'Fixed '], want: ['Checking staging.', 'Fixed ', 'the steer bug.'] },
+      { name: 'complete second run', written: 'Checking staging.\n\nFixed the steer bug.', emitted: ['Checking staging.', 'Fixed the steer bug.'], want: ['Checking staging.', 'Fixed the steer bug.'] },
+      { name: 'only first run streamed', written: 'Checking staging.\n\nFixed the steer bug.', emitted: ['Checking staging.'], want: ['Checking staging.', 'Fixed the steer bug.'] },
+      { name: 'no streamed chunks before completion', written: 'Checking staging.\n\nFixed the steer bug.', emitted: [], want: ['Checking staging.\n\nFixed the steer bug.'] },
+      { name: 'mid-turn join preserves unheard earlier run on double newline', written: 'Checked staging.\n\nFixed the steer bug.', emitted: ['Fixed '], want: ['Fixed ', 'Checked staging.\n\nthe steer bug.'] },
+      { name: 'mid-turn join preserves unheard earlier run on single newline', written: 'Checking staging.\nFixed the steer bug.', emitted: ['Fixed '], want: ['Fixed ', 'Checking staging.\n\nthe steer bug.'] },
+      { name: 'skipped middle run is preserved when later run streamed', written: 'Run 1.\n\nRun 2.\n\nRun 3.', emitted: ['Run 1.', 'Run 3.'], want: ['Run 1.', 'Run 3.', 'Run 2.'] },
+      { name: 'single-newline separated runs both streamed', written: 'Checking staging.\nFixed the steer bug.', emitted: ['Checking staging.\n', 'Fixed the steer bug.'], want: ['Checking staging.\n', 'Fixed the steer bug.'] },
+      { name: 'CRLF-leading second run matches at cursor without repetition', written: 'Checked.\n\r\nFixed it.', emitted: ['Checked.\n', '\r\nFixed '], want: ['Checked.\n', '\r\nFixed ', 'it.'] },
+    ]) {
+      const f = fixture()
+      const running = {
+        ...structuredClone(disk),
+        session: { ...disk.session, status: 'running', source_type: '' },
+        acp_state: 'running',
+        messages: [disk.messages[0]],
+        events: [],
+        latest_event_seq: 10,
+      }
+      const completed = {
+        ...structuredClone(disk),
+        session: { ...disk.session, status: 'idle', source_type: '' },
+        acp_state: 'idle',
+        messages: [
+          disk.messages[0],
+          { seq: 15, role: 'assistant', content: scenario.written, blocks: [], created_at: '2026-11-29T10:05:05Z' },
+        ],
+        events: [
+          { seq: 16, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } },
+        ],
+        latest_event_seq: 16,
+      }
+      f.setRead(async () => structuredClone(running))
+      await f.stream.context()
+      f.stream.start()
+      f.stream.follow(f.task())
+      await f.stream.refresh()
+
+      scenario.emitted.forEach((content, idx) => {
+        f.emit({
+          seq: 11 + idx * 2,
+          session_id: disk.session.id,
+          type: 'acp_message',
+          at: `2026-11-29T10:05:0${idx + 1}Z`,
+          content,
+          projection_key: `acp_text:cloud:run${idx + 1}`,
+          projection_op: 'append',
+          acp: { id: disk.session.id, state: 'running', text_run_id: `run${idx + 1}` },
+        })
+      })
+      if (scenario.emitted.length) {
+        await delay(250)
+      }
+
+      f.setRead(async () => structuredClone(completed))
+      f.emit({ seq: 16, session_id: disk.session.id, type: 'session', at: '2026-11-29T10:05:05Z' })
+      await f.stream.refresh()
+
+      const spoken = f.sent.filter((item) => item.speak).map((item) => item.text)
+      expect(spoken, scenario.name).toEqual(scenario.want)
+      f.stream.stop()
+    }
+  })
+
+  test('reconciles unsent final tail when completed Cloud snapshot arrives after terminal acp idle', async () => {
+    const f = fixture()
+    const running = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'running', source_type: '' },
+      acp_state: 'running',
+      messages: [disk.messages[0]],
+      events: [],
+      latest_event_seq: 10,
+    }
+    const completed = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'idle', source_type: '' },
+      acp_state: 'idle',
+      messages: [
+        disk.messages[0],
+        { seq: 14, role: 'assistant', content: 'Checked staging. Fixed the steer bug.', blocks: [], created_at: '2026-11-29T10:05:05Z' },
+      ],
+      events: [
+        { seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } },
+      ],
+      latest_event_seq: 15,
+    }
+    f.setRead(async () => structuredClone(running))
+    await f.stream.context()
+    f.stream.start()
+    f.stream.follow(f.task())
+    await f.stream.refresh()
+
+    f.emit({
+      seq: 12,
+      session_id: disk.session.id,
+      type: 'acp_message',
+      at: '2026-11-29T10:05:02Z',
+      content: 'Checked staging. ',
+      projection_key: 'acp_text:cloud:reply',
+      projection_op: 'append',
+      acp: { id: disk.session.id, state: 'running' },
+    })
+    f.setRead(async () => structuredClone(completed))
+    f.emit({ seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } })
+    expect(f.sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['Checked staging. '])
+
+    // Without any manual refresh(), terminal acp:idle automatically refreshes the canonical snapshot and delivers the unsent tail.
+    await tick()
+    expect(f.sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['Checked staging. ', 'Fixed the steer bug.'])
+    f.stream.stop()
+  })
+
+  test('fast Cloud turn ending with acp idle and zero streamed deltas speaks only the canonical written answer', async () => {
+    const f = fixture()
+    const running = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'running', source_type: '' },
+      acp_state: 'running',
+      messages: [disk.messages[0]],
+      events: [],
+      latest_event_seq: 10,
+    }
+    const completed = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'idle', source_type: '' },
+      acp_state: 'idle',
+      messages: [
+        disk.messages[0],
+        { seq: 14, role: 'assistant', content: 'Fixed the steer bug.', blocks: [], created_at: '2026-11-29T10:05:05Z' },
+      ],
+      events: [
+        { seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } },
+      ],
+      latest_event_seq: 15,
+    }
+    f.setRead(async () => structuredClone(running))
+    await f.stream.context()
+    f.stream.start()
+    f.stream.follow(f.task())
+    await f.stream.refresh()
+
+    f.setRead(async () => structuredClone(completed))
+    f.emit({ seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } })
+    await tick()
+    expect(f.sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['Fixed the steer bug.'])
+    f.stream.stop()
+  })
+
+  test('in-flight stale pre-idle read cannot speak empty-completion fallback before post-idle snapshot arrives', async () => {
+    const f = fixture()
+    const running = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'running', source_type: '' },
+      acp_state: 'running',
+      messages: [disk.messages[0]],
+      events: [],
+      latest_event_seq: 10,
+      replay_cursor: 10,
+    }
+    const completed = {
+      ...structuredClone(disk),
+      session: { ...disk.session, status: 'idle', source_type: '' },
+      acp_state: 'idle',
+      messages: [
+        disk.messages[0],
+        { seq: 14, role: 'assistant', content: 'Fixed the steer bug.', blocks: [], created_at: '2026-11-29T10:05:05Z' },
+      ],
+      events: [
+        { seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } },
+      ],
+      latest_event_seq: 15,
+      replay_cursor: 15,
+    }
+    f.setRead(async () => structuredClone(running))
+    await f.stream.context()
+    f.stream.start()
+    f.stream.follow(f.task())
+    await f.stream.refresh()
+
+    const staleRead = deferred()
+    const freshRead = deferred()
+    let calls = 0
+    f.setRead(() => {
+      calls += 1
+      return calls === 1 ? staleRead.promise : freshRead.promise
+    })
+
+    // Kick off a pre-idle read, then deliver acp:idle (seq 15) while staleRead is still in flight.
+    const pendingRefresh = f.stream.refresh()
+    f.emit({ seq: 15, session_id: disk.session.id, type: 'acp', at: '2026-11-29T10:05:05Z', acp: { id: disk.session.id, state: 'idle' } })
+
+    // Resolving staleRead (cursor 10 < terminal seq 15) must NOT speak an empty-completion fallback.
+    staleRead.resolve(structuredClone(running))
+    await tick()
+    expect(f.sent.filter((item) => item.speak)).toEqual([])
+
+    // Once the post-idle snapshot (cursor 15) arrives, only the canonical written answer is spoken.
+    freshRead.resolve(structuredClone(completed))
+    await pendingRefresh
+    expect(f.sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['Fixed the steer bug.'])
+    f.stream.stop()
+  })
+
+  test('replays canonical voice-tail golden fixture across snapshot replace and live append without duplication', async () => {
+    const sent = []
+    let emit
+    let syncedCursor
+    const [page1, page2] = voiceTailGolden.pages
+    const baseUser = {
+      seq: 1,
+      role: 'user',
+      content: 'What changed?',
+      blocks: [{ type: 'voice_context', id: 'call-1', request_id: 'req-golden' }],
+      created_at: '2026-12-07T11:59:59Z',
+    }
+    let snapshot = {
+      session: { ...page1.want.session, status: 'running', source_type: '' },
+      messages: [baseUser],
+      events: structuredClone(page1.want.events),
+      latest_event_seq: page1.want.replay_cursor,
+      replay_cursor: page1.want.replay_cursor,
+      history_revision: page1.want.history_revision,
+      acp_state: 'running',
+    }
+    const stream = new VoiceTaskStream(
+      {
+        read: async () => structuredClone(snapshot),
+        subscribe: (_after, onEvent, _onConn, cursor) => {
+          emit = onEvent
+          syncedCursor = cursor
+          return () => {}
+        },
+      },
+      'call-1',
+      (text, speak, id, sourceSeq) => sent.push({ text, speak, id, sourceSeq }),
+      () => {},
+    )
+    await stream.context()
+    stream.start()
+    stream.follow({ id: 'req-golden', callId: 'call-1' })
+    await stream.refresh()
+    expect(syncedCursor()).toBe(2)
+    expect(sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['Checked staging. '])
+
+    emit(structuredClone(page2.want.events[0]))
+    await delay(250)
+    expect(syncedCursor()).toBe(3)
+    expect(sent.filter((item) => item.speak).map((item) => item.text)).toEqual(['Checked staging. ', 'Fixed the steer bug.'])
+    stream.stop()
   })
 })

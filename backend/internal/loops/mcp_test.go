@@ -6,9 +6,9 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/sessionevents"
 )
 
 type fakeEventSink struct {
@@ -171,7 +171,7 @@ func TestMCPUpdateEmptyBoardsClearsAssignments(t *testing.T) {
 }
 
 func TestMCPBoardsListsAvailableBoards(t *testing.T) {
-	want := []BoardSummary{{ID: "board-1", Name: "Home", IsDefault: true}}
+	want := []BoardSummary{{ID: "board-1", Name: "Home"}}
 	tools := NewMCPTools(&fakeMCPService{}, WithBoards(&fakeBoardService{boards: want}))
 
 	_, out, err := tools.Boards(context.Background(), nil, MCPListInput{})

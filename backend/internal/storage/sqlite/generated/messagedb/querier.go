@@ -9,13 +9,15 @@ import (
 )
 
 type Querier interface {
-	DeleteMessagesByThread(ctx context.Context, threadID string) error
+	CanonicalHistoryMessages(ctx context.Context, arg CanonicalHistoryMessagesParams) ([]Message, error)
+	DeleteMessagesAfter(ctx context.Context, arg DeleteMessagesAfterParams) error
 	GetMessageTime(ctx context.Context, arg GetMessageTimeParams) (int64, error)
 	InsertMessage(ctx context.Context, arg InsertMessageParams) error
 	LatestUserMessageBeforeEvent(ctx context.Context, arg LatestUserMessageBeforeEventParams) (LatestUserMessageBeforeEventRow, error)
 	ListMessageRangeSizes(ctx context.Context, arg ListMessageRangeSizesParams) ([]ListMessageRangeSizesRow, error)
 	ListMessagesByThread(ctx context.Context, threadID string) ([]Message, error)
 	ListMessagesByThreadRange(ctx context.Context, arg ListMessagesByThreadRangeParams) ([]Message, error)
+	ListRecentHumanMessages(ctx context.Context, arg ListRecentHumanMessagesParams) ([]Message, error)
 	ListUserMessageBoundaries(ctx context.Context, arg ListUserMessageBoundariesParams) ([]ListUserMessageBoundariesRow, error)
 	NextMessageSeq(ctx context.Context, threadID string) (int64, error)
 }

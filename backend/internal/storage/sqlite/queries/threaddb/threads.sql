@@ -1,7 +1,8 @@
 -- name: ListSessions :many
-SELECT *
+SELECT sqlc.embed(threads), CAST(COALESCE((SELECT seq FROM thread_history_heads WHERE thread_id = threads.id), 0) AS INTEGER) AS transcript_head
 FROM threads
 WHERE archived = sqlc.arg(filter_archived)
+  AND (CAST(sqlc.arg(filter_workspace_id) AS TEXT) = '' OR workspace_id = sqlc.arg(filter_workspace_id))
   AND (sqlc.arg(filter_include_children) OR parent_id IS NULL OR parent_id = '')
   AND (NOT sqlc.arg(filter_root_only) OR parent_id IS NULL OR parent_id = '')
   AND (NOT sqlc.arg(filter_parent_only) OR COALESCE(parent_id, '') = sqlc.arg(filter_parent_id))
@@ -23,10 +24,11 @@ ORDER BY last_attention_at_ms DESC, id
 LIMIT CASE WHEN sqlc.arg(filter_limit) > 0 THEN sqlc.arg(filter_limit) ELSE -1 END;
 
 -- name: ListChildSessions :many
-SELECT *
+SELECT sqlc.embed(threads), CAST(COALESCE((SELECT seq FROM thread_history_heads WHERE thread_id = threads.id), 0) AS INTEGER) AS transcript_head
 FROM threads
 WHERE parent_id = sqlc.arg(filter_parent_id)
   AND archived = sqlc.arg(filter_archived)
+  AND (CAST(sqlc.arg(filter_workspace_id) AS TEXT) = '' OR workspace_id = sqlc.arg(filter_workspace_id))
   AND (sqlc.arg(filter_runtime) = '' OR runtime = sqlc.arg(filter_runtime))
   AND (sqlc.arg(filter_source_type) = '' OR COALESCE(source_type, '') = sqlc.arg(filter_source_type))
   AND (sqlc.arg(filter_source_id) = '' OR COALESCE(source_id, '') = sqlc.arg(filter_source_id))
@@ -100,6 +102,25 @@ SELECT * FROM threads
 WHERE id = sqlc.arg(ref) OR slug = sqlc.arg(ref)
 LIMIT 1;
 
+-- name: GetSessionWithTranscript :one
+SELECT sqlc.embed(threads), CAST(COALESCE((SELECT seq FROM thread_history_heads WHERE thread_id = threads.id), 0) AS INTEGER) AS transcript_head
+FROM threads
+WHERE id = sqlc.arg(ref) OR slug = sqlc.arg(ref)
+LIMIT 1;
+
+-- name: ListRunningBotChildren :many
+SELECT child.id, child.title
+FROM threads AS child
+JOIN threads AS bot ON bot.id = child.parent_id AND bot.source_type = 'bot' AND bot.archived = 0
+WHERE child.parent_id = sqlc.arg(bot_id)
+  AND bot.workspace_id = sqlc.arg(workspace_id)
+  AND child.workspace_id = bot.workspace_id
+  AND child.archived = 0
+  AND child.runtime = 'acp'
+  AND child.status = 'running'
+  AND COALESCE(child.source_type, '') IN ('', 'bot_worker')
+ORDER BY child.last_attention_at_ms DESC, child.id;
+
 -- name: GetThreadIDByID :one
 SELECT id
 FROM threads
@@ -127,8 +148,10 @@ INSERT INTO threads (
   cwd,
   artifact_surface,
   mcp_server_policy,
+  cloud_credential_profile_id,
   deferred_mcp_tools,
   project_path,
+  additional_directories,
   error,
   model_provider,
   model,
@@ -152,7 +175,8 @@ INSERT INTO threads (
   pending_steer_message,
   unread,
   goal,
-  turn
+  turn,
+  workspace_id
 ) VALUES (
   sqlc.arg(id),
   sqlc.arg(slug),
@@ -167,8 +191,10 @@ INSERT INTO threads (
   sqlc.narg(cwd),
   sqlc.narg(artifact_surface),
   sqlc.narg(mcp_server_policy),
+  sqlc.narg(cloud_credential_profile_id),
   sqlc.arg(deferred_mcp_tools),
   sqlc.narg(project_path),
+  sqlc.narg(additional_directories),
   sqlc.narg(error),
   sqlc.narg(model_provider),
   sqlc.narg(model),
@@ -192,7 +218,8 @@ INSERT INTO threads (
   sqlc.arg(pending_steer_message),
   sqlc.arg(unread),
   sqlc.arg(goal),
-  sqlc.arg(turn)
+  sqlc.arg(turn),
+  sqlc.arg(workspace_id)
 )
 ON CONFLICT(id) DO UPDATE SET
   slug = excluded.slug,
@@ -208,8 +235,10 @@ ON CONFLICT(id) DO UPDATE SET
   cwd = excluded.cwd,
   artifact_surface = excluded.artifact_surface,
   mcp_server_policy = excluded.mcp_server_policy,
+  cloud_credential_profile_id = excluded.cloud_credential_profile_id,
   deferred_mcp_tools = excluded.deferred_mcp_tools,
   project_path = excluded.project_path,
+  additional_directories = excluded.additional_directories,
   model_provider = excluded.model_provider,
   model = excluded.model,
   reasoning_effort = excluded.reasoning_effort,
@@ -221,16 +250,17 @@ ON CONFLICT(id) DO UPDATE SET
   total_tokens = excluded.total_tokens,
   context_tokens = excluded.context_tokens,
   context_window_tokens = excluded.context_window_tokens,
-  queued_messages = excluded.queued_messages,
+  queued_messages = CASE WHEN threads.source_type IS 'swarm_worker' AND threads.archived = 1 THEN threads.queued_messages ELSE excluded.queued_messages END,
   source_type = excluded.source_type,
-  source_id = excluded.source_id,
-  archived = excluded.archived,
+  source_id = CASE WHEN threads.source_type IS 'swarm_worker' THEN threads.source_id ELSE excluded.source_id END,
+  archived = CASE WHEN threads.source_type IS 'swarm_worker' THEN threads.archived ELSE excluded.archived END,
   created_at_ms = excluded.created_at_ms,
   updated_at_ms = excluded.updated_at_ms,
   last_attention_at_ms = excluded.last_attention_at_ms,
   pinned = excluded.pinned,
   pending_steer_message = excluded.pending_steer_message,
   unread = excluded.unread,
+  workspace_id = excluded.workspace_id,
   turn = CASE WHEN excluded.status IN ('running', 'interrupted') THEN threads.turn ELSE '' END;
 
 -- name: ListSessionSubtree :many
@@ -246,17 +276,27 @@ SELECT subtree.id FROM subtree;
 -- name: IsMainBot :one
 SELECT EXISTS (SELECT 1 FROM bots WHERE thread_id = sqlc.arg(thread_id) AND main = 1);
 
--- name: SetArchived :exec
+-- name: SetArchived :many
 UPDATE threads
 SET
   archived = sqlc.arg(archived),
   unread = CASE WHEN sqlc.arg(archived) != 0 THEN 0 ELSE unread END
-WHERE id IN (sqlc.slice('ids'));
+WHERE id IN (sqlc.slice('ids'))
+  AND (sqlc.arg(archived) != 0 OR source_type IS NOT 'swarm_worker'
+    OR (coalesce(source_id, '') <> '' AND NOT EXISTS (
+      SELECT 1 FROM swarm_members WHERE thread_id = threads.id AND state = 'killed'
+    )))
+RETURNING id;
 
 -- name: SetPinned :exec
 UPDATE threads
 SET pinned = sqlc.arg(pinned)
 WHERE id = sqlc.arg(id) OR parent_id = sqlc.arg(id);
+
+-- name: SetThreadSpace :exec
+UPDATE threads
+SET space_id = sqlc.narg(space_id)
+WHERE id = sqlc.arg(id);
 
 -- name: UpdateSessionTitle :exec
 UPDATE threads
@@ -402,8 +442,9 @@ WHERE status = sqlc.arg(status)
 UPDATE threads
 SET error = sqlc.narg(error)
 WHERE id = sqlc.arg(id);
--- name: GetTranscriptRevision :one
-SELECT transcript_revision
+-- name: GetTranscriptCheckpoint :one
+SELECT transcript_revision AS revision,
+  CAST(COALESCE((SELECT seq FROM thread_history_heads WHERE thread_id = threads.id), 0) AS INTEGER) AS head
 FROM threads
 WHERE id = sqlc.arg(id);
 
@@ -417,3 +458,13 @@ UPDATE threads
 SET context_window_tokens = CASE WHEN model IS sqlc.narg(model) THEN context_window_tokens ELSE 0 END,
     model = sqlc.narg(model), reasoning_effort = sqlc.narg(reasoning_effort), updated_at_ms = sqlc.arg(updated_at_ms)
 WHERE id = sqlc.arg(id);
+
+
+-- name: SwitchSessionAgent :execrows
+UPDATE threads
+SET acp_agent = sqlc.arg(agent), acp_session_id = NULL,
+    cloud_credential_profile_id = sqlc.narg(credential_profile_id),
+    model_provider = sqlc.narg(model_provider), model = sqlc.narg(model),
+    reasoning_effort = sqlc.narg(reasoning_effort), context_window_tokens = 0
+WHERE id = sqlc.arg(id) AND runtime = 'acp' AND status NOT IN ('running', 'interrupted')
+  AND NOT (archived = 1 AND source_type IS 'swarm_worker');

@@ -1,6 +1,6 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
-import { Archive, CornerDownRight, Pencil, Pin, X } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, useLocation, useNavigate } from '@tanstack/react-router'
+import { Archive, Cloud, CornerDownRight, Folder, FolderMinus, Pencil, Pin, Trash2, X } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { SessionHoverDetails } from '@/components/sidebar/SessionHoverDetails'
 import { ActiveRowHighlight } from '@/components/sidebar/SidebarScroll'
@@ -11,11 +11,20 @@ import { KeyboardShortcut } from '@/components/ui/KeyboardShortcut'
 import { Modal } from '@/components/ui/Modal'
 import { ContextMenu, MenuRow } from '@/components/ui/Popover'
 import { useToast } from '@/components/ui/toast'
-import { dismissSessionError, setSessionArchived, setSessionPinned, setSessionTitle } from '@/lib/api/sessions'
+import { projectsQuery } from '@/lib/api/projects'
+import {
+  deleteSession,
+  dismissSessionError,
+  setSessionArchived,
+  setSessionPinned,
+  setSessionTitle,
+} from '@/lib/api/sessions'
 import type { Session } from '@/lib/api/types'
+import { useIsCloudViewer } from '@/lib/cloudSession'
 import { useContextMenuTrigger } from '@/lib/hooks/useContextMenuTrigger'
 import { invalidateSessionLists } from '@/lib/query/invalidate'
 import { RuntimeBadge } from './RuntimeBadge'
+import { endThreadDrag, startThreadDrag, useMoveThread } from './threadDrop'
 
 // Auto-generated chat slugs (chat-2026-06-06-153125) carry no scannable
 // signal; turn them into a friendly date label instead.
@@ -30,6 +39,10 @@ export function sessionLabel(session: Session): string {
     : created.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   return `Chat · ${when}`
 }
+
+// Indicators and the hover actions that replace them share one slot size, so
+// the swap never moves anything sideways.
+const SLOT_CLASS = 'grid size-5 place-items-center'
 
 function isCoarsePointer() {
   return window.matchMedia?.('(pointer: coarse)').matches === true
@@ -52,26 +65,30 @@ export function stateDot(session: Pick<Session, 'status' | 'unread' | 'error' | 
 export function SessionRow({
   session,
   child = false,
-  shortcutIndex,
-  shortcutMode = false,
+  groupKey,
+  shortcut,
   showRuntimeBadge = true,
   reserveIconSpace,
 }: {
   session: Session
   child?: boolean
-  shortcutIndex?: number
-  shortcutMode?: boolean
+  groupKey?: string
+  shortcut?: number
   showRuntimeBadge?: boolean
   reserveIconSpace: boolean
 }) {
-  const shortcut = shortcutMode && shortcutIndex ? shortcutIndex : undefined
+  const isViewer = useIsCloudViewer()
+  const readOnlyCloud = session.backend === 'cloud' && isViewer
   const title = sessionLabel(session)
   const state = stateDot(session)
+  const runsInCloud = session.backend === 'cloud' && session.runtime_ref?.execution_mode !== 'local_acp'
   const [rename, setRename] = useState<null | 'inline' | 'modal'>(null)
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const menuTriggers = useContextMenuTrigger(setMenu)
   const startRename = () => setRename(isCoarsePointer() ? 'modal' : 'inline')
   const inlineEditing = rename === 'inline'
+  const showActions = !shortcut && !readOnlyCloud
+  const movable = !child && !readOnlyCloud && !inlineEditing
   const icon = child ? (
     <CornerDownRight size={12} className="text-ink-3" />
   ) : showRuntimeBadge && session.runtime === 'acp' ? (
@@ -89,6 +106,9 @@ export function SessionRow({
           params={{ sessionId: session.id }}
           className="group relative flex h-[30px] select-none items-center gap-2 rounded-lg px-2.5 text-[13px] text-ink transition-colors duration-150 [-webkit-touch-callout:none] max-sm:h-11 max-sm:gap-2.5 max-sm:px-3 max-sm:text-[15px]"
           inactiveProps={{ className: 'hover:bg-list-hover' }}
+          draggable={movable}
+          onDragStart={movable ? (event) => startThreadDrag(event, { session, from: groupKey }) : undefined}
+          onDragEnd={endThreadDrag}
           {...menuTriggers}
         >
           {({ isActive }) => (
@@ -102,37 +122,43 @@ export function SessionRow({
               {inlineEditing ? (
                 <RenameField session={session} onDone={() => setRename(null)} />
               ) : (
-                <span className="min-w-0 flex-1 truncate-fade">
-                  {title}
-                </span>
-              )}
-              {inlineEditing ? null : shortcut ? (
-                <span className="flex min-w-8 shrink-0 justify-end">
-                  <KeyboardShortcut value={shortcut} />
-                </span>
-              ) : state ? (
-                <span
-                  className={`flex min-w-8 shrink-0 items-center justify-end ${
-                    shortcutMode ? '' : 'group-hover:hidden'
-                  }`}
-                >
-                  <span title={state.title} className={`size-1.5 shrink-0 rounded-full ${state.className}`} />
-                </span>
-              ) : null}
-              {shortcutMode || inlineEditing ? null : (
                 <>
-                  {session.status === 'error' ? <DismissErrorButton session={session} /> : null}
-                  <PinButton session={session} />
-                  <ArchiveButton session={session} />
+                  <span className="min-w-0 flex-1 truncate-fade">
+                    {title}
+                  </span>
+                  {shortcut ? (
+                    <KeyboardShortcut value={shortcut} />
+                  ) : runsInCloud || state ? (
+                    <span className={`flex shrink-0 items-center gap-1 ${showActions ? 'group-hover:hidden' : ''}`}>
+                      {runsInCloud && (
+                        <span role="img" title="Jaz Cloud" aria-label="Cloud thread" className={`${SLOT_CLASS} text-ink-3`}>
+                          <Cloud size={14} />
+                        </span>
+                      )}
+                      {state && (
+                        <span role="img" title={state.title} aria-label={state.title} className={SLOT_CLASS}>
+                          <span className={`size-1.5 rounded-full ${state.className}`} />
+                        </span>
+                      )}
+                    </span>
+                  ) : null}
+                  {showActions && (
+                    <span className="hidden shrink-0 items-center gap-1 group-hover:flex max-sm:flex max-sm:gap-2.5">
+                      {session.status === 'error' ? <DismissErrorButton session={session} /> : null}
+                      <PinButton session={session} />
+                      <ArchiveButton session={session} />
+                    </span>
+                  )}
                 </>
               )}
             </>
           )}
         </Link>
       </HoverCard>
-      {menu ? (
+      {menu && !readOnlyCloud ? (
         <RowActionsMenu
           session={session}
+          groupKey={groupKey}
           point={menu}
           onClose={() => setMenu(null)}
           onRename={startRename}
@@ -148,7 +174,7 @@ export function SessionRow({
 function useRenameSession(session: Session) {
   const queryClient = useQueryClient()
   const mutation = useMutation({
-    mutationFn: (title: string) => setSessionTitle(session.id, title),
+    mutationFn: (title: string) => setSessionTitle(session.id, title, session.backend === 'cloud'),
     onSettled: () => invalidateSessionLists(queryClient, { session: session.id }),
   })
   return (title: string) => {
@@ -275,7 +301,7 @@ function PinButton({ session }: { session: Session }) {
         e.stopPropagation()
         toggle()
       }}
-      className={`${pinned ? 'text-primary' : 'text-ink-3'} hidden size-5 shrink-0 cursor-pointer place-items-center rounded transition-colors duration-150 hover:bg-surface-2 hover:text-ink group-hover:grid max-sm:grid max-sm:size-8`}
+      className={`${SLOT_CLASS} ${pinned ? 'text-primary' : 'text-ink-3'} cursor-pointer rounded transition-colors duration-150 hover:bg-surface-2 hover:text-ink max-sm:size-8`}
     >
       <Pin size={13} className={pinned ? 'fill-current' : ''} />
     </button>
@@ -320,7 +346,7 @@ function ArchiveButton({ session }: { session: Session }) {
         e.stopPropagation()
         archive()
       }}
-      className="hidden size-5 shrink-0 cursor-pointer place-items-center rounded text-ink-3 transition-colors duration-150 group-hover:grid hover:bg-surface-2 hover:text-ink max-sm:grid max-sm:size-8"
+      className={`${SLOT_CLASS} cursor-pointer rounded text-ink-3 transition-colors duration-150 hover:bg-surface-2 hover:text-ink max-sm:size-8`}
     >
       <Archive size={13} />
     </button>
@@ -331,22 +357,47 @@ function ArchiveButton({ session }: { session: Session }) {
 // child threads; rename hands back to the row's inline editor or touch dialog.
 function RowActionsMenu({
   session,
+  groupKey,
   point,
   onClose,
   onRename,
 }: {
   session: Session
+  groupKey?: string
   point: { x: number; y: number }
   onClose: () => void
   onRename: () => void
 }) {
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const pathname = useLocation({ select: (loc) => loc.pathname })
+  const toast = useToast()
+  const isCloud = session.backend === 'cloud'
+  const projects = useQuery(projectsQuery)
   const { pinned, toggle: togglePin } = usePinToggle(session)
   const archive = useArchive(session)
+  const move = useMoveThread()
+
+  const remove = useMutation({
+    mutationFn: () => deleteSession(session.id),
+    onSuccess: () => {
+      invalidateSessionLists(queryClient)
+      toast('Deleted chat')
+      if (pathname === `/sessions/${session.id}`) {
+        void navigate({ to: '/new' })
+      }
+    },
+    onError: (error) => {
+      toast(error instanceof Error ? error.message : 'Could not delete chat', 'danger')
+    },
+  })
 
   const run = (fn: () => void) => {
     onClose()
     fn()
   }
+
+  const targets = (projects.data ?? []).filter((project) => project.id !== session.space_id && project.id !== groupKey)
 
   return (
     <ContextMenu point={point} onClose={onClose}>
@@ -368,6 +419,37 @@ function RowActionsMenu({
           Archive
         </span>
       </MenuRow>
+      {targets.length > 0 || session.space_id ? (
+        <div className="my-1 border-t border-border/60 pt-1">
+          <p className="px-2.5 py-1 text-[11px] font-medium text-ink-3">Move to project</p>
+          {session.space_id ? (
+            <MenuRow onClick={() => run(() => move({ session, spaceId: '' }))}>
+              <span className="flex items-center gap-2">
+                <FolderMinus size={13} />
+                Remove from project
+              </span>
+            </MenuRow>
+          ) : null}
+          {targets.map((project) => (
+            <MenuRow key={project.id} onClick={() => run(() => move({ session, spaceId: project.id }))}>
+              <span className="flex items-center gap-2 truncate">
+                <Folder size={13} className="shrink-0" />
+                <span className="truncate">{project.name}</span>
+              </span>
+            </MenuRow>
+          ))}
+        </div>
+      ) : null}
+      {isCloud ? (
+        <div className="mt-1 border-t border-border/60 pt-1">
+          <MenuRow onClick={() => run(() => remove.mutate())}>
+            <span className="flex items-center gap-2 text-danger">
+              <Trash2 size={13} />
+              Delete
+            </span>
+          </MenuRow>
+        </div>
+      ) : null}
     </ContextMenu>
   )
 }

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/wins/jaz/backend/internal/buildinfo"
+	"github.com/gluonfield/jaz/backend/internal/buildinfo"
 )
 
 func printVersion(w io.Writer) {

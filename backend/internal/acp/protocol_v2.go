@@ -9,8 +9,7 @@ import (
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	acpv2 "github.com/gluonfield/acp-transport/acp/v2"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 // protocolV2 marks a connection negotiated at ACP v2; version is a property
@@ -335,23 +334,25 @@ func normalizeConfigOptionsV2(raw json.RawMessage) json.RawMessage {
 }
 
 type newSessionRequestV2 struct {
-	Meta         map[string]any      `json:"_meta,omitempty"`
-	Cwd          string              `json:"cwd"`
-	MCPServers   []json.RawMessage   `json:"mcpServers,omitempty"`
-	SystemPrompt *acpv2.SystemPrompt `json:"systemPrompt,omitempty"`
+	Meta                  map[string]any      `json:"_meta,omitempty"`
+	Cwd                   string              `json:"cwd"`
+	AdditionalDirectories []string            `json:"additionalDirectories,omitempty"`
+	MCPServers            []json.RawMessage   `json:"mcpServers,omitempty"`
+	SystemPrompt          *acpv2.SystemPrompt `json:"systemPrompt,omitempty"`
 }
 
-func (m *Manager) newACPSessionV2(ctx context.Context, ac *agentConn, agent string, cfg AgentConfig, cwd string, session storage.Session, systemPromptExtensions promptmodule.Modules) (acpSessionInfo, error) {
-	meta, err := m.sessionMeta(ctx, agent, cfg, cwd, session.RuntimeRef.ArtifactSurface, session.RuntimeRef.MCPServerPolicy, session.SourceType, systemPromptExtensions)
+func (m *Manager) newACPSessionV2(ctx context.Context, ac *agentConn, agent string, cfg AgentConfig, cwd string, session storage.Session) (acpSessionInfo, error) {
+	meta, err := m.sessionMeta(ctx, agent, cfg, session.RuntimeRef.ArtifactSurface, session.RuntimeRef.MCPServerPolicy, session.SourceType)
 	if err != nil {
 		return acpSessionInfo{}, err
 	}
 	systemPrompt, meta := sessionSystemPromptV2(meta)
 	raw, err := ac.peer.Call(ctx, acpv2.AgentMethodSessionNew, newSessionRequestV2{
-		Meta:         meta,
-		Cwd:          cwd,
-		MCPServers:   m.mcpServersV2(m.mcpServersForAgent(m.mcpAuthContext(ctx, ac.sandboxed), ac.initRaw, session.RuntimeRef.MCPServerPolicy, agent), agent),
-		SystemPrompt: systemPrompt,
+		Meta:                  meta,
+		Cwd:                   cwd,
+		AdditionalDirectories: m.additionalDirectories(ac.initRaw, session),
+		MCPServers:            m.mcpServersV2(ac.mcpServers, agent),
+		SystemPrompt:          systemPrompt,
 	})
 	if err != nil {
 		return acpSessionInfo{}, withSignInHint(fmt.Errorf("create acp %s session: %w", "agent", ac.withProcessStderr(err)))
@@ -370,26 +371,28 @@ func (m *Manager) newACPSessionV2(ctx context.Context, ac *agentConn, agent stri
 
 // restoreACPSessionV2 resumes a stored provider session over v2; without
 // replayFrom the agent replays nothing, matching the v1 session/resume path.
-func (m *Manager) restoreACPSessionV2(ctx context.Context, ac *agentConn, agentName string, session storage.Session, cfg AgentConfig, cwd, mcpServerPolicy string, systemPromptExtensions promptmodule.Modules) (string, ModeState, bool, error) {
+func (m *Manager) restoreACPSessionV2(ctx context.Context, ac *agentConn, agentName string, session storage.Session, cfg AgentConfig, cwd, mcpServerPolicy string) (string, ModeState, bool, error) {
 	storedID := session.RuntimeRef.SessionID
 	if storedID != "" {
-		meta, err := m.sessionRestoreMeta(ctx, agentName, cfg, cwd, session.RuntimeRef.ArtifactSurface, mcpServerPolicy, session.SourceType, systemPromptExtensions)
+		meta, err := m.sessionRestoreMeta(ctx, agentName, cfg, session.RuntimeRef.ArtifactSurface, mcpServerPolicy, session.SourceType)
 		if err != nil {
 			return "", ModeState{}, false, err
 		}
 		systemPrompt, meta := sessionSystemPromptV2(meta)
 		raw, err := ac.peer.Call(ctx, acpv2.AgentMethodSessionResume, struct {
-			Meta         map[string]any      `json:"_meta,omitempty"`
-			Cwd          string              `json:"cwd"`
-			MCPServers   []json.RawMessage   `json:"mcpServers,omitempty"`
-			SessionID    acpv2.SessionID     `json:"sessionId"`
-			SystemPrompt *acpv2.SystemPrompt `json:"systemPrompt,omitempty"`
+			Meta                  map[string]any      `json:"_meta,omitempty"`
+			Cwd                   string              `json:"cwd"`
+			AdditionalDirectories []string            `json:"additionalDirectories,omitempty"`
+			MCPServers            []json.RawMessage   `json:"mcpServers,omitempty"`
+			SessionID             acpv2.SessionID     `json:"sessionId"`
+			SystemPrompt          *acpv2.SystemPrompt `json:"systemPrompt,omitempty"`
 		}{
-			Meta:         meta,
-			Cwd:          cwd,
-			MCPServers:   m.mcpServersV2(m.mcpServersForAgent(m.mcpAuthContext(ctx, ac.sandboxed), ac.initRaw, mcpServerPolicy, agentName), agentName),
-			SessionID:    acpv2.SessionID(storedID),
-			SystemPrompt: systemPrompt,
+			Meta:                  meta,
+			Cwd:                   cwd,
+			AdditionalDirectories: m.additionalDirectories(ac.initRaw, session),
+			MCPServers:            m.mcpServersV2(ac.mcpServers, agentName),
+			SessionID:             acpv2.SessionID(storedID),
+			SystemPrompt:          systemPrompt,
 		})
 		if err == nil {
 			raw = normalizeConfigOptionsV2(raw)
@@ -399,16 +402,19 @@ func (m *Manager) restoreACPSessionV2(ctx context.Context, ac *agentConn, agentN
 			}), cfg)
 			return storedID, modes, true, err
 		}
-		replaceable, inspectErr := m.replaceableUnmaterializedSession(session, agentName, cfg, err)
+		replaceable, inspectErr := m.replaceableMissingSession(session, agentName, cfg, err)
 		if inspectErr != nil {
 			return "", ModeState{}, false, inspectErr
 		}
 		if !replaceable {
+			if isMissingACPSession(err) {
+				return "", ModeState{}, false, fmt.Errorf("cannot resume ACP session %s: the agent no longer has its conversation history", storedID)
+			}
 			return "", ModeState{}, false, withSignInHint(fmt.Errorf("resume ACP session %s: %w", storedID, err))
 		}
-		m.log.Warn("replacing unmaterialized agent session", "agent", agentName, "session", session.ID, "acp_session", storedID)
+		m.log.Warn("replacing missing agent session without transcript", "agent", agentName, "session", session.ID, "acp_session", storedID)
 	}
-	acpSession, err := m.newACPSessionV2(ctx, ac, agentName, cfg, cwd, session, systemPromptExtensions)
+	acpSession, err := m.newACPSessionV2(ctx, ac, agentName, cfg, cwd, session)
 	if err != nil {
 		return "", ModeState{}, false, err
 	}

@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/gitjail"
+	"github.com/gluonfield/jaz/backend/internal/gitjail"
 )
 
 // FileChange is one changed path in a session's working tree relative to the

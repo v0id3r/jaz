@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/botdb"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/botdb"
 )
 
 func TestADeliveryAndADropOfOneCommitmentCannotBothHappen(t *testing.T) {
@@ -270,12 +270,26 @@ func TestUnfinishedTasksRetryWithoutDuplicateWakesAndKeepBackoffAcrossRestart(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: "Compare the quotes"}); err != nil {
-		t.Fatal(err)
+	for _, request := range []string{"Compare the quotes", "Confirm lead times"} {
+		if _, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: request}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	retryAt := func(wantAttempts int) int64 {
+		t.Helper()
+		var earliest, latest int64
+		var minAttempts, maxAttempts int
+		err := store.db.QueryRow("SELECT min(wake_at_ms), max(wake_at_ms), min(wake_attempts), max(wake_attempts) FROM bot_commitments").
+			Scan(&earliest, &latest, &minAttempts, &maxAttempts)
+		if err != nil || earliest == 0 || earliest != latest || minAttempts != wantAttempts || maxAttempts != wantAttempts {
+			t.Fatalf("batched retry: times %d–%d, attempts %d–%d, error %v", earliest, latest, minAttempts, maxAttempts, err)
+		}
+		return latest
+	}
+	delivery := storage.TurnDelivery{SessionID: bot.ID, Message: storage.NewTaskWake("[owed]")}
 	wake := func(want bool) {
 		t.Helper()
-		err := store.QueueTurn(storage.TurnDelivery{SessionID: bot.ID, Message: storage.NewInternalQueuedMessage("[owed]"), Wake: true})
+		err := store.QueueTurn(delivery)
 		if want && err != nil || !want && !errors.Is(err, storage.ErrNothingStalled) {
 			t.Fatalf("wake = %v, want eligible %v", err, want)
 		}
@@ -295,14 +309,16 @@ func TestUnfinishedTasksRetryWithoutDuplicateWakesAndKeepBackoffAcrossRestart(t 
 			t.Fatal(err)
 		}
 	}
+	invalid := delivery
+	invalid.Closes = []int64{-1}
+	if err := store.QueueTurn(invalid); !errors.Is(err, storage.ErrCommitmentNotOpen) {
+		t.Fatalf("wake with failed delivery = %v", err)
+	}
 	wake(true)
 	wake(false)
 	finish()
 	wake(false)
-	var first int64
-	if err := store.db.QueryRow("SELECT wake_at_ms FROM bot_commitments").Scan(&first); err != nil {
-		t.Fatal(err)
-	}
+	first := retryAt(1)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -319,9 +335,8 @@ func TestUnfinishedTasksRetryWithoutDuplicateWakesAndKeepBackoffAcrossRestart(t 
 		t.Fatalf("eligible bots = %v, %v", eligible, err)
 	}
 	wake(true)
-	var second int64
-	if err := store.db.QueryRow("SELECT wake_at_ms FROM bot_commitments").Scan(&second); err != nil || second <= first {
-		t.Fatalf("retry did not back off: first %d, second %d, error %v", first, second, err)
+	if second := retryAt(2); second <= first {
+		t.Fatalf("retry did not back off: first %d, second %d", first, second)
 	}
 	wake(false)
 	finish()
@@ -397,6 +412,11 @@ func TestWaitingTaskResumesOnlyItsDeliveredQuestionAfterARealUserReply(t *testin
 	if err != nil || loaded.Status != storage.CommitmentWaitingForUser || loaded.QuestionSeq != task.QuestionSeq || loaded.ReplySeq == 0 {
 		t.Fatalf("user reply must leave the task blocked with answer evidence: %+v, %v", loaded, err)
 	}
+	// Earlier editors could store a check after the question was delivered.
+	staleCheck := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := store.db.Exec("UPDATE bot_commitments SET check_at_ms = ? WHERE id = ?", staleCheck, task.ID); err != nil {
+		t.Fatal(err)
+	}
 	resume := storage.Commitment{ID: task.ID, BotID: bot.ID, Status: storage.CommitmentPending, QuestionSeq: task.QuestionSeq + 1}
 	if err := store.UpdateCommitment(resume); err == nil {
 		t.Fatal("a different question's receipt resumed the wait")
@@ -406,7 +426,7 @@ func TestWaitingTaskResumesOnlyItsDeliveredQuestionAfterARealUserReply(t *testin
 		t.Fatal(err)
 	}
 	loaded, err = store.LoadCommitment(task.ID)
-	if err != nil || loaded.Status != storage.CommitmentPending || loaded.QuestionSeq != 0 || loaded.ReplySeq != 0 {
+	if err != nil || loaded.Status != storage.CommitmentPending || loaded.QuestionSeq != 0 || loaded.ReplySeq != 0 || loaded.CheckAt != nil {
 		t.Fatalf("explicit resume = %+v, %v", loaded, err)
 	}
 	if err := store.UpdateCommitment(task); err == nil {
@@ -493,6 +513,20 @@ func TestTaskDependenciesBlockExecutionAndRejectCyclesOrOtherBots(t *testing.T) 
 	loaded.Status = storage.CommitmentPending
 	if err := store.UpdateCommitment(loaded); err == nil {
 		t.Fatal("an active task was reset to pending")
+	}
+
+	// Simulate a persisted pending task with a running worker. A partial edit
+	// still has to validate the status it will preserve.
+	if _, err := store.db.Exec("UPDATE bot_commitments SET status = ? WHERE id = ?", storage.CommitmentPending, dependent.ID); err != nil {
+		t.Fatal(err)
+	}
+	patch := storage.Commitment{ID: dependent.ID, BotID: bot.ID, Note: "Check supplier quotes"}
+	if err := store.UpdateCommitment(patch); err == nil {
+		t.Fatal("a partial edit preserved pending status while a worker was active")
+	}
+	after, err := store.LoadCommitment(dependent.ID)
+	if err != nil || after.Status != storage.CommitmentPending || !after.Moving || after.Note != loaded.Note {
+		t.Fatalf("failed partial edit was not rolled back: %+v, %v", after, err)
 	}
 }
 
@@ -590,8 +624,8 @@ func TestTaskRecoveryAndCompletionAccountForWorkersStartedByItsWorker(t *testing
 	if err != nil || !loaded.Moving {
 		t.Fatalf("task ignored its active descendant worker: %+v, %v", loaded, err)
 	}
-	if len(loaded.Threads) != 1 || loaded.Threads[0].ID != worker.ID {
-		t.Fatalf("derived worker activity changed the direct task links: %+v", loaded.Threads)
+	if len(loaded.Threads) != 2 || loaded.Threads[0].ID != worker.ID || loaded.Threads[1].ID != child.ID || loaded.Threads[1].ParentID != worker.ID || loaded.Threads[1].State != "working" {
+		t.Fatalf("connected task threads = %+v, want direct worker and active descendant", loaded.Threads)
 	}
 	watch, err := store.ListWatchBots()
 	if err != nil || len(watch) != 0 {
@@ -617,5 +651,127 @@ func TestTaskRecoveryAndCompletionAccountForWorkersStartedByItsWorker(t *testing
 	}
 	if err := store.DropCommitment(task.ID, "Cancelled", time.Now()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCommitmentListsAllConnectedThreadsDeduplicatedAcrossStatesAndLinks(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	bot, err := store.CreateSession(storage.CreateSession{Slug: "bot", SourceType: storage.SourceBot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: "Audit connected threads"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishedWorker, err := store.CreateSession(storage.CreateSession{Slug: "finished-worker", Title: "Finished worker", SourceType: storage.SourceBotWorker, SourceID: bot.ID, ParentID: bot.ID, Commitment: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartSessionTurn(finishedWorker.ID, storage.Turn{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishSessionTurn(finishedWorker.ID, storage.StatusIdle, "", time.Now().UTC(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// A child worker that is also directly linked to the same task must appear once.
+	childWorking, err := store.CreateSession(storage.CreateSession{Slug: "child-working", Title: "Child working", SourceType: storage.SourceBotWorker, SourceID: bot.ID, ParentID: finishedWorker.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LinkCommitmentThread(bot.ID, childWorking.ID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartSessionTurn(childWorking.ID, storage.Turn{}); err != nil {
+		t.Fatal(err)
+	}
+	failedWorker, err := store.CreateSession(storage.CreateSession{Slug: "failed-worker", Title: "Failed worker", SourceType: storage.SourceBotWorker, SourceID: bot.ID, ParentID: bot.ID, Commitment: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartSessionTurn(failedWorker.ID, storage.Turn{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishSessionTurn(failedWorker.ID, storage.StatusError, "boom", time.Now().UTC(), nil); err != nil {
+		t.Fatal(err)
+	}
+	idleChild, err := store.CreateSession(storage.CreateSession{Slug: "idle-child", Title: "Idle child", SourceType: storage.SourceBotWorker, SourceID: bot.ID, ParentID: failedWorker.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivedGrandchild, err := store.CreateSession(storage.CreateSession{Slug: "archived-grandchild", Title: "Archived grandchild", SourceType: storage.SourceBotWorker, SourceID: bot.ID, ParentID: idleChild.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetArchived(archivedGrandchild.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	// Internal memory search threads are not user-facing task threads.
+	if _, err := store.CreateSession(storage.CreateSession{Slug: "mem", Title: "Memory search", SourceType: storage.SourceMemorySearch, SourceID: "q", ParentID: finishedWorker.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := store.LoadCommitment(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]storage.CommitmentThread{}
+	for _, thread := range loaded.Threads {
+		if _, dup := got[thread.ID]; dup {
+			t.Fatalf("duplicate thread %s in %+v", thread.ID, loaded.Threads)
+		}
+		got[thread.ID] = thread
+	}
+	want := map[string]struct {
+		parent string
+		state  string
+	}{
+		finishedWorker.ID:     {bot.ID, "finished"},
+		childWorking.ID:       {finishedWorker.ID, "working"},
+		failedWorker.ID:       {bot.ID, "failed"},
+		idleChild.ID:          {failedWorker.ID, "idle"},
+		archivedGrandchild.ID: {idleChild.ID, "gone"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("connected threads = %+v, want %d threads", loaded.Threads, len(want))
+	}
+	for id, expect := range want {
+		thread, ok := got[id]
+		if !ok || thread.ParentID != expect.parent || thread.State != expect.state {
+			t.Fatalf("thread %s = %+v, want parent=%s state=%s", id, thread, expect.parent, expect.state)
+		}
+	}
+
+	// Reusing finishedWorker for a follow-up task connects both it and its descendant.
+	followup, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: "Follow-up task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LinkCommitmentThread(bot.ID, finishedWorker.ID, followup.ID); err != nil {
+		t.Fatal(err)
+	}
+	loadedFollowup, err := store.LoadCommitment(followup.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var followupIDs []string
+	for _, thread := range loadedFollowup.Threads {
+		followupIDs = append(followupIDs, thread.ID)
+	}
+	if !slices.Contains(followupIDs, finishedWorker.ID) || !slices.Contains(followupIDs, childWorking.ID) || len(followupIDs) != 2 {
+		t.Fatalf("reused task threads = %+v, want [%s, %s]", loadedFollowup.Threads, finishedWorker.ID, childWorking.ID)
+	}
+	// A directly linked root always precedes its directly linked descendant even
+	// if the descendant has an earlier created_at_ms.
+	if _, err := store.db.Exec("UPDATE threads SET created_at_ms = 1 WHERE id = ?", childWorking.ID); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.LoadCommitment(task.ID)
+	if err != nil || len(reloaded.Threads) < 2 || reloaded.Threads[0].ID != finishedWorker.ID || reloaded.Threads[1].ID != childWorking.ID {
+		t.Fatalf("reordered root/descendant threads = %+v, %v; want root %s before child %s", reloaded.Threads, err, finishedWorker.ID, childWorking.ID)
 	}
 }

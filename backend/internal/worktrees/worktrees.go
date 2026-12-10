@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/gitinfo"
-	"github.com/wins/jaz/backend/internal/pathsafe"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/gitinfo"
+	"github.com/gluonfield/jaz/backend/internal/pathsafe"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Worktree struct {
@@ -68,6 +68,28 @@ func Managed(workspace string, session storage.Session) (Worktree, bool) {
 	}, true
 }
 
+// All returns a session's managed worktrees: its own and those of its further
+// working directories, each named after its directory.
+func All(workspace string, session storage.Session) []Worktree {
+	var all []Worktree
+	if worktree, ok := Managed(workspace, session); ok {
+		all = append(all, worktree)
+	}
+	if session.RuntimeRef == nil {
+		return all
+	}
+	for _, dir := range session.RuntimeRef.AdditionalDirectories {
+		if cwd := checkoutPath(workspace, dir.Cwd); cwd != "" {
+			var branch string
+			if dir.ProjectPath != "" {
+				branch = "jaz/" + filepath.Base(cwd)
+			}
+			all = append(all, Worktree{Cwd: cwd, ProjectPath: dir.ProjectPath, Branch: branch})
+		}
+	}
+	return all
+}
+
 // AddWorktree names the directory after its owning thread. A reviewer can
 // share that directory while keeping its own slug and project path.
 func Owner(store sessionReader, workspace string, worktree Worktree) (Worktree, error) {
@@ -81,20 +103,27 @@ func Owner(store sessionReader, workspace string, worktree Worktree) (Worktree, 
 			return Worktree{}, err
 		}
 		for _, session := range sessions {
-			owner, ok := Managed(workspace, session)
-			if ok && session.Slug == slug && owner.Cwd == worktree.Cwd {
-				return owner, nil
+			for _, owner := range All(workspace, session) {
+				if owner.Cwd == worktree.Cwd && owner.Branch == "jaz/"+slug {
+					return owner, nil
+				}
 			}
 		}
 	}
 	return Worktree{}, fmt.Errorf("no owning thread for worktree %s", worktree.Cwd)
 }
 
+// Ensure restores each of the session's managed worktrees that is missing.
 func Ensure(ctx context.Context, store sessionReader, workspace string, session storage.Session) error {
-	worktree, ok := Managed(workspace, session)
-	if !ok {
-		return nil
+	for _, worktree := range All(workspace, session) {
+		if err := ensure(ctx, store, workspace, worktree); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func ensure(ctx context.Context, store sessionReader, workspace string, worktree Worktree) error {
 	defer LockCheckout(workspace, worktree.Cwd)()
 	if _, err := os.Stat(worktree.Cwd); err == nil {
 		return nil

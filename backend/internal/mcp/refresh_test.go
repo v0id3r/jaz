@@ -6,15 +6,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/tools"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/tools"
 )
 
 func TestAsyncRefreshStopsOnManagerClose(t *testing.T) {
@@ -252,5 +254,122 @@ func TestProxyRefreshPreservesSessionAndActiveCalls(t *testing.T) {
 	assertTools(0)
 	if _, err := session.CallTool(ctx, &mcpsdk.CallToolParams{Name: name}); err == nil {
 		t.Fatal("removed tool remained callable")
+	}
+}
+
+func TestIdleThreadDiscoversAndCallsServerConnectedMidThread(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	remote := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "remote"}, nil)
+	remote.AddTool(&mcpsdk.Tool{Name: "echo", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+		return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "finished"}}}, nil
+	})
+	upstream := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return remote }, nil))
+	defer upstream.Close()
+	store := &testStore{}
+	manager := NewManager(store, nil, tools.NewRegistry(), log.New(io.Discard))
+	defer manager.Close()
+	manager.sessionTTL = 150 * time.Millisecond
+	proxy := httptest.NewServer(manager.Handler())
+	defer proxy.Close()
+	changed := make(chan struct{}, 1)
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test"}, &mcpsdk.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *mcpsdk.ToolListChangedRequest) { changed <- struct{}{} },
+	})
+	thread := &http.Client{Transport: headerTransport{headers: []mcpconfig.Header{{Name: mcpsession.HeaderName, Value: "thread"}}}}
+	session, err := client.Connect(ctx, &mcpsdk.StreamableClientTransport{Endpoint: proxy.URL, HTTPClient: thread, MaxRetries: -1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if list, err := session.ListTools(ctx, nil); err != nil || len(list.Tools) != 0 {
+		t.Fatalf("tools before connecting = %v, %v", list, err)
+	}
+	time.Sleep(4 * manager.sessionTTL)
+	store.servers = []mcpconfig.Server{{ID: "remote", Name: "remote", URL: upstream.URL, Enabled: true}}
+	if status := manager.RefreshServer(ctx, "remote"); status.Status != "connected" {
+		t.Fatalf("connect status = %+v", status)
+	}
+	select {
+	case <-changed:
+	case <-ctx.Done():
+		t.Fatal("idle thread received no tools/list_changed for the new server")
+	}
+	list, err := session.ListTools(ctx, nil)
+	if err != nil || len(list.Tools) != 1 {
+		t.Fatalf("tools after connecting = %v, %v", list, err)
+	}
+	result, err := session.CallTool(ctx, &mcpsdk.CallToolParams{Name: list.Tools[0].Name})
+	if err != nil || result.IsError {
+		t.Fatalf("call new server's tool = %v, %v", result, err)
+	}
+}
+
+func TestFirstProxyClientDiscoversServersOutsideAWarmedSubset(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	upstream := httptest.NewServer(newEchoHandler())
+	defer upstream.Close()
+	store := &testStore{servers: []mcpconfig.Server{
+		{ID: "warm", Name: "warm", URL: upstream.URL, Enabled: true},
+		{ID: "cold", Name: "cold", URL: upstream.URL, Enabled: true},
+	}}
+	manager := NewManager(store, nil, tools.NewRegistry(), log.New(io.Discard))
+	defer manager.Close()
+	if status := manager.RefreshServer(ctx, "warm"); status.Status != "connected" {
+		t.Fatalf("warm server status = %+v", status)
+	}
+	proxy := httptest.NewServer(manager.Handler())
+	defer proxy.Close()
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "first-agent"}, nil)
+	session, err := client.Connect(ctx, &mcpsdk.StreamableClientTransport{Endpoint: proxy.URL, DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	list, err := session.ListTools(ctx, nil)
+	if err != nil || len(list.Tools) != 2 || list.Tools[0].Name != "mcp_cold_echo" || list.Tools[1].Name != "mcp_warm_echo" {
+		t.Fatalf("initial catalog = %v, %v", list, err)
+	}
+}
+
+func TestProxySessionLivesOnlyWhileItsNotificationStreamIsConnected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	manager := NewManager(&testStore{}, nil, tools.NewRegistry(), log.New(io.Discard))
+	defer manager.Close()
+	manager.sessionTTL = 150 * time.Millisecond
+	proxy := httptest.NewServer(manager.Handler())
+	defer proxy.Close()
+	send := func(ctx context.Context, method, session, body string) *http.Response {
+		t.Helper()
+		request, _ := http.NewRequestWithContext(ctx, method, proxy.URL, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		if session != "" {
+			request.Header.Set("Mcp-Session-Id", session)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { response.Body.Close() })
+		return response
+	}
+	session := send(ctx, http.MethodPost, "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`).Header.Get("Mcp-Session-Id")
+	send(ctx, http.MethodPost, session, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	streamCtx, drop := context.WithCancel(ctx)
+	if status := send(streamCtx, http.MethodGet, session, "").StatusCode; status != http.StatusOK {
+		t.Fatalf("notification stream status = %d", status)
+	}
+	const ping = `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	time.Sleep(4 * manager.sessionTTL)
+	if status := send(ctx, http.MethodPost, session, ping).StatusCode; status != http.StatusOK {
+		t.Fatalf("session with a connected stream expired: status %d", status)
+	}
+	drop()
+	time.Sleep(4 * manager.sessionTTL)
+	if status := send(ctx, http.MethodPost, session, ping).StatusCode; status != http.StatusNotFound {
+		t.Fatalf("session outlived its dropped stream: status %d", status)
 	}
 }

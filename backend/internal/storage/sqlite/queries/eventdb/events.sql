@@ -138,19 +138,45 @@ LIMIT sqlc.arg(limit_count);
 -- name: BotChatPageTarget :one
 SELECT CAST(COALESCE(MIN(seq), 0) AS INTEGER) AS seq
 FROM (
-  SELECT seq FROM session_events
+  SELECT MAX(seq) AS seq FROM session_events
   WHERE thread_id = sqlc.arg(thread_id)
-    AND (type IN ('room_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
+    AND (type IN ('room_message', 'voice_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
       OR (type = 'bot_activity' AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.kind') = 'unreachable'))
+  GROUP BY CASE WHEN projection_key <> '' THEN 'k:' || projection_key ELSE 's:' || CAST(seq AS TEXT) END
   ORDER BY seq DESC LIMIT sqlc.arg(turns)
 );
 
+-- name: ListRecentBotConversationEvents :many
+WITH ranked AS (
+  SELECT
+    type,
+    content,
+    created_at_ms,
+    seq,
+    ROW_NUMBER() OVER (
+      PARTITION BY CASE WHEN projection_key <> '' THEN 'k:' || projection_key ELSE 's:' || CAST(seq AS TEXT) END
+      ORDER BY seq DESC
+    ) AS rn
+  FROM session_events
+  WHERE thread_id = sqlc.arg(thread_id) AND type IN ('room_message', 'voice_message')
+    AND (type = 'voice_message' OR (
+      json_extract(CASE WHEN json_valid(content) THEN content END, '$.speaker') = 'bot'
+      AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.bot_id') = thread_id
+    ))
+)
+SELECT type, content, created_at_ms
+FROM ranked
+WHERE rn = 1
+ORDER BY seq DESC
+LIMIT sqlc.arg(limit_count);
+
 -- name: BotChatPageStart :one
 SELECT CAST(COALESCE((
-  SELECT seq FROM session_events
+  SELECT MAX(seq) AS seq FROM session_events
   WHERE thread_id = sqlc.arg(thread_id) AND seq < sqlc.arg(before_seq)
-    AND (type IN ('room_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
+    AND (type IN ('room_message', 'voice_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
       OR (type = 'bot_activity' AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.kind') = 'unreachable'))
+  GROUP BY CASE WHEN projection_key <> '' THEN 'k:' || projection_key ELSE 's:' || CAST(seq AS TEXT) END
   ORDER BY seq DESC LIMIT 1 OFFSET sqlc.arg(turns)
 ), 0) AS INTEGER) AS seq;
 
@@ -190,7 +216,7 @@ WHERE session_events.thread_id = sqlc.arg(thread_id)
   AND session_events.seq < sqlc.arg(before_seq)
   AND session_events.seq > sqlc.arg(start_seq)
   AND sqlc.arg(chat_only)
-  AND session_events.type IN ('acp', 'room_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
+  AND session_events.type IN ('acp', 'room_message', 'voice_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
 ORDER BY seq DESC
 LIMIT sqlc.arg(limit_count);
 
@@ -218,7 +244,7 @@ WHERE session_events.thread_id = sqlc.arg(thread_id)
   AND session_events.seq < sqlc.arg(before_seq)
   AND session_events.seq > sqlc.arg(start_seq)
   AND sqlc.arg(chat_only)
-  AND session_events.type IN ('acp', 'room_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
+  AND session_events.type IN ('acp', 'room_message', 'voice_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
 ORDER BY seq DESC
 LIMIT sqlc.arg(limit_count);
 
@@ -352,6 +378,19 @@ ON CONFLICT(thread_id, seq) DO UPDATE SET
   plan = excluded.plan,
   permission = excluded.permission,
   created_at_ms = excluded.created_at_ms;
+
+-- name: UpdateSessionEvent :execrows
+UPDATE session_events
+SET coalesce_key = sqlc.arg(coalesce_key),
+    projection_key = sqlc.arg(projection_key),
+    projection_op = sqlc.arg(projection_op),
+    type = sqlc.arg(type),
+    content = sqlc.arg(content),
+    acp = sqlc.narg(acp),
+    plan = sqlc.narg(plan),
+    permission = sqlc.narg(permission),
+    created_at_ms = sqlc.arg(created_at_ms)
+WHERE thread_id = sqlc.arg(thread_id) AND seq = sqlc.arg(seq);
 
 -- name: DeleteSessionEventByCoalesceKey :execrows
 DELETE FROM session_events

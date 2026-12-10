@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 )
 
 func (m *Manager) applySessionControls(job *jobState, raw json.RawMessage) bool {
@@ -216,7 +216,7 @@ func (m *Manager) setSessionConfig(ctx context.Context, job *jobState, id, value
 	if modelChange && agentPolicyForAgent(job.ACPAgent).modelMetaKey != "" {
 		return fmt.Errorf("agent %q drops Jaz's instructions when its model changes mid-session; start a new thread to use %s", CanonicalAgentName(job.ACPAgent), value)
 	}
-	peer := m.peer(job.ID)
+	peer := m.sessionPeer(job)
 	if peer == nil {
 		return fmt.Errorf("agent connection is unavailable")
 	}

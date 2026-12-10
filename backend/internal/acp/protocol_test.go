@@ -9,9 +9,9 @@ import (
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	jsonstore "github.com/gluonfield/jaz/backend/internal/storage/json"
 )
 
 func TestACPTransportDecodesChunkMessageID(t *testing.T) {
@@ -815,13 +815,18 @@ func TestSessionInfoUpdatePublishesAndPersistsTitle(t *testing.T) {
 		t.Fatalf("response = %s", raw)
 	}
 
-	select {
-	case event := <-sub:
-		if event.Type != "acp" || event.ACP == nil || event.ACP.Title != "Derived ACP title" {
-			t.Fatalf("unexpected event %#v", event)
+	for _, kind := range []string{sessionevents.TypeSession, "acp"} {
+		select {
+		case event := <-sub:
+			if event.Type != kind || event.SessionID != session.ID {
+				t.Fatalf("unexpected event %#v", event)
+			}
+			if kind == "acp" && (event.ACP == nil || event.ACP.Title != "Derived ACP title") {
+				t.Fatalf("unexpected title event %#v", event)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
 	}
 	loaded, err := store.LoadSession(session.ID)
 	if err != nil {

@@ -7,7 +7,7 @@ import (
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestSpawnTitleSurvivesRuntimeTitles(t *testing.T) {
@@ -17,7 +17,7 @@ func TestSpawnTitleSurvivesRuntimeTitles(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	manager := NewManager(store, Config{}, nil)
-	session, err := manager.createStoredSession(SpawnRequest{ACPAgent: AgentCodex, Title: "Проба Codex"}, AgentConfig{}, "")
+	session, err := manager.store.CreateSession(manager.storedSessionInput(SpawnRequest{ACPAgent: AgentCodex, Title: "Проба Codex"}, AgentConfig{}, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

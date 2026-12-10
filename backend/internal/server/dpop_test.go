@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	devicesapi "github.com/wins/jaz/backend/internal/httpapi/devices"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	sqlite "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	devicesapi "github.com/gluonfield/jaz/backend/internal/httpapi/devices"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	sqlite "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestProofModeIssuesAccessTokensAndRequiresTheirProof(t *testing.T) {

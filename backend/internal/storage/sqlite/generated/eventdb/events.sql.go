@@ -33,10 +33,11 @@ func (q *Queries) AdvanceSessionEventRevision(ctx context.Context, arg AdvanceSe
 
 const botChatPageStart = `-- name: BotChatPageStart :one
 SELECT CAST(COALESCE((
-  SELECT seq FROM session_events
+  SELECT MAX(seq) AS seq FROM session_events
   WHERE thread_id = ?1 AND seq < ?2
-    AND (type IN ('room_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
+    AND (type IN ('room_message', 'voice_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
       OR (type = 'bot_activity' AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.kind') = 'unreachable'))
+  GROUP BY CASE WHEN projection_key <> '' THEN 'k:' || projection_key ELSE 's:' || CAST(seq AS TEXT) END
   ORDER BY seq DESC LIMIT 1 OFFSET ?3
 ), 0) AS INTEGER) AS seq
 `
@@ -57,10 +58,11 @@ func (q *Queries) BotChatPageStart(ctx context.Context, arg BotChatPageStartPara
 const botChatPageTarget = `-- name: BotChatPageTarget :one
 SELECT CAST(COALESCE(MIN(seq), 0) AS INTEGER) AS seq
 FROM (
-  SELECT seq FROM session_events
+  SELECT MAX(seq) AS seq FROM session_events
   WHERE thread_id = ?1
-    AND (type IN ('room_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
+    AND (type IN ('room_message', 'voice_message', 'mcp_app', 'artifact', 'permission_request', 'loop_created', 'agent_switch')
       OR (type = 'bot_activity' AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.kind') = 'unreachable'))
+  GROUP BY CASE WHEN projection_key <> '' THEN 'k:' || projection_key ELSE 's:' || CAST(seq AS TEXT) END
   ORDER BY seq DESC LIMIT ?2
 )
 `
@@ -581,6 +583,65 @@ func (q *Queries) ListOverviewEvents(ctx context.Context, threadID string) ([]Li
 	return items, nil
 }
 
+const listRecentBotConversationEvents = `-- name: ListRecentBotConversationEvents :many
+WITH ranked AS (
+  SELECT
+    type,
+    content,
+    created_at_ms,
+    seq,
+    ROW_NUMBER() OVER (
+      PARTITION BY CASE WHEN projection_key <> '' THEN 'k:' || projection_key ELSE 's:' || CAST(seq AS TEXT) END
+      ORDER BY seq DESC
+    ) AS rn
+  FROM session_events
+  WHERE thread_id = ?2 AND type IN ('room_message', 'voice_message')
+    AND (type = 'voice_message' OR (
+      json_extract(CASE WHEN json_valid(content) THEN content END, '$.speaker') = 'bot'
+      AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.bot_id') = thread_id
+    ))
+)
+SELECT type, content, created_at_ms
+FROM ranked
+WHERE rn = 1
+ORDER BY seq DESC
+LIMIT ?1
+`
+
+type ListRecentBotConversationEventsParams struct {
+	LimitCount int64  `json:"limit_count"`
+	ThreadID   string `json:"thread_id"`
+}
+
+type ListRecentBotConversationEventsRow struct {
+	Type        string `json:"type"`
+	Content     string `json:"content"`
+	CreatedAtMs int64  `json:"created_at_ms"`
+}
+
+func (q *Queries) ListRecentBotConversationEvents(ctx context.Context, arg ListRecentBotConversationEventsParams) ([]ListRecentBotConversationEventsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentBotConversationEvents, arg.LimitCount, arg.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentBotConversationEventsRow{}
+	for rows.Next() {
+		var i ListRecentBotConversationEventsRow
+		if err := rows.Scan(&i.Type, &i.Content, &i.CreatedAtMs); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSessionEventCompactionPage = `-- name: ListSessionEventCompactionPage :many
 SELECT
   thread_id,
@@ -695,7 +756,7 @@ WHERE session_events.thread_id = ?2
   AND session_events.seq < ?3
   AND session_events.seq > ?4
   AND ?5
-  AND session_events.type IN ('acp', 'room_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
+  AND session_events.type IN ('acp', 'room_message', 'voice_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
 ORDER BY seq DESC
 LIMIT ?1
 `
@@ -787,7 +848,7 @@ WHERE session_events.thread_id = ?2
   AND session_events.seq < ?3
   AND session_events.seq > ?4
   AND ?5
-  AND session_events.type IN ('acp', 'room_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
+  AND session_events.type IN ('acp', 'room_message', 'voice_message', 'bot_activity', 'mcp_app', 'artifact', 'permission_request', 'permission_response', 'loop_created', 'agent_switch')
 ORDER BY seq DESC
 LIMIT ?1
 `
@@ -1225,6 +1286,54 @@ type SkipSessionEventCompactionParams struct {
 
 func (q *Queries) SkipSessionEventCompaction(ctx context.Context, arg SkipSessionEventCompactionParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, skipSessionEventCompaction, arg.ThreadID, arg.EventRevision, arg.RunningStatus)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateSessionEvent = `-- name: UpdateSessionEvent :execrows
+UPDATE session_events
+SET coalesce_key = ?1,
+    projection_key = ?2,
+    projection_op = ?3,
+    type = ?4,
+    content = ?5,
+    acp = ?6,
+    plan = ?7,
+    permission = ?8,
+    created_at_ms = ?9
+WHERE thread_id = ?10 AND seq = ?11
+`
+
+type UpdateSessionEventParams struct {
+	CoalesceKey   string         `json:"coalesce_key"`
+	ProjectionKey string         `json:"projection_key"`
+	ProjectionOp  string         `json:"projection_op"`
+	Type          string         `json:"type"`
+	Content       string         `json:"content"`
+	Acp           sql.NullString `json:"acp"`
+	Plan          sql.NullString `json:"plan"`
+	Permission    sql.NullString `json:"permission"`
+	CreatedAtMs   int64          `json:"created_at_ms"`
+	ThreadID      string         `json:"thread_id"`
+	Seq           int64          `json:"seq"`
+}
+
+func (q *Queries) UpdateSessionEvent(ctx context.Context, arg UpdateSessionEventParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateSessionEvent,
+		arg.CoalesceKey,
+		arg.ProjectionKey,
+		arg.ProjectionOp,
+		arg.Type,
+		arg.Content,
+		arg.Acp,
+		arg.Plan,
+		arg.Permission,
+		arg.CreatedAtMs,
+		arg.ThreadID,
+		arg.Seq,
+	)
 	if err != nil {
 		return 0, err
 	}

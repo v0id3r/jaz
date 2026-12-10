@@ -1,71 +1,93 @@
 import { useQuery } from '@tanstack/react-query'
-import { ChevronDown, Copy, Download, FolderOpen, Share } from 'lucide-react'
+import { Copy, Download, FolderOpen, Share } from 'lucide-react'
 import { useState } from 'react'
+import { SaveAsAppMenu, type AppSource } from '@/components/apps/SaveAsApp'
 import { ShareFileDialog } from '@/components/session/ShareFileDialog'
-import { IconButton } from '@/components/ui/IconButton'
-import { MenuRow, Popover } from '@/components/ui/Popover'
+import { ActionRow, MenuButton } from '@/components/ui/ActionMenu'
+import { Button } from '@/components/ui/Button'
 import { useToast } from '@/components/ui/toast'
-import { apiBaseUrl } from '@/lib/api/client'
-import { sessionFileDownloadUrl } from '@/lib/api/sessions'
+import { ApiError, apiBaseUrl } from '@/lib/api/client'
+import { effectiveCloudRunId, sessionFileDownloadUrl } from '@/lib/api/sessions'
 import { writeClipboard } from '@/lib/clipboard'
 import { isIOS } from '@/lib/ios'
+import { isOutsideSessionRoots } from '@shared/fileActions'
 
-export function CopyPathMenuRow({ path, onClose, autoFocus }: { path: string; onClose: () => void; autoFocus?: boolean }) {
+function useOpenFileFolder(sessionId: string, path: string, cloudRunId?: string, enabled = true) {
   const toast = useToast()
-  return <MenuRow role="menuitem" autoFocus={autoFocus} onClick={async () => {
-    onClose()
-    if (await writeClipboard(path)) toast('Path copied')
-    else toast('Could not copy path', 'danger')
-  }}>
-    <span className="flex items-center gap-2"><Copy size={15} aria-hidden />Copy path</span>
-  </MenuRow>
-}
-
-export function FileActions({ sessionId, path, beforeDownload }: { sessionId: string; path: string; beforeDownload?: () => Promise<boolean> }) {
-  const toast = useToast()
-  const [open, setOpen] = useState(false)
-  const [shareOpen, setShareOpen] = useState(false)
   const backendUrl = apiBaseUrl()
-  const installedIOS = isIOS() && window.matchMedia('(display-mode: standalone)').matches
-  const ExportIcon = installedIOS ? Share : Download
-  const { data: canReveal } = useQuery({
+  const actions = globalThis.window?.jaz?.fileActions
+  const canReveal = enabled && actions && !effectiveCloudRunId(sessionId, cloudRunId)
+  const { data: available } = useQuery({
     queryKey: ['fileFolder', backendUrl, sessionId],
-    queryFn: () => window.jaz?.fileActions?.canReveal(backendUrl, sessionId) ?? Promise.resolve(false),
+    queryFn: () => actions?.canReveal(backendUrl, sessionId) ?? Promise.resolve(false),
+    enabled: Boolean(canReveal),
     staleTime: 60_000,
     retry: false,
   })
-  const exportFile = async () => {
-    setOpen(false)
+  return canReveal && available
+    ? () => actions.reveal(backendUrl, sessionId, path).catch((error: Error) => toast(error.message, 'danger'))
+    : undefined
+}
+
+export function FileFolderFallback({ sessionId, path, cloudRunId, error }: {
+  sessionId: string
+  path: string
+  cloudRunId?: string
+  error: unknown
+}) {
+  const outsideRoots = error instanceof ApiError && error.status === 400 && isOutsideSessionRoots(error.body)
+  const reveal = useOpenFileFolder(sessionId, path, cloudRunId, outsideRoots)
+  return reveal ? <Button size="sm" onClick={() => void reveal()}>Open folder</Button> : null
+}
+
+export function CopyPathMenuRow({ path, onClose }: { path: string; onClose: () => void }) {
+  const toast = useToast()
+  return <ActionRow onClose={onClose} action={{ label: 'Copy path', icon: Copy, onSelect: async () => {
+    if (await writeClipboard(path)) toast('Path copied')
+    else toast('Could not copy path', 'danger')
+  } }} />
+}
+
+// A file's "…" menu. A file that can be an app saves as one from it too.
+export function FileActions({ sessionId, cloudRunId, path, beforeDownload, app }: {
+  sessionId: string
+  cloudRunId?: string
+  path: string
+  beforeDownload?: () => Promise<boolean>
+  app?: AppSource
+}) {
+  const toast = useToast()
+  const runId = effectiveCloudRunId(sessionId, cloudRunId)
+  const reveal = useOpenFileFolder(sessionId, path, runId)
+  const [shareOpen, setShareOpen] = useState(false)
+  const installedIOS = isIOS() && window.matchMedia('(display-mode: standalone)').matches
+  const download = async () => {
     if (beforeDownload && !await beforeDownload()) return
     if (installedIOS) {
       setShareOpen(true)
       return
     }
-    const link = document.createElement('a')
-    link.href = sessionFileDownloadUrl(sessionId, path)
-    link.download = ''
-    link.click()
+    try {
+      const href = await sessionFileDownloadUrl(sessionId, path, runId)
+      const link = document.createElement('a')
+      link.href = href
+      link.download = ''
+      link.click()
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Could not download file', 'danger')
+    }
   }
+  const rows = (close: () => void) => (
+    <>
+      <CopyPathMenuRow path={path} onClose={close} />
+      {reveal ? <ActionRow onClose={close} action={{ label: 'Open folder', icon: FolderOpen, onSelect: () => void reveal() }} /> : null}
+      <ActionRow onClose={close} action={{ label: installedIOS ? 'Share file…' : 'Download file', icon: installedIOS ? Share : Download, onSelect: () => void download() }} />
+    </>
+  )
   return <>
-    <Popover open={open} onClose={() => setOpen(false)} placement="below" align="end"
-      trigger={<IconButton size="sm" aria-label="File actions" title="File actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <ChevronDown size={15} />
-      </IconButton>}>
-      <div role="menu" aria-label="File actions">
-        <CopyPathMenuRow path={path} onClose={() => setOpen(false)} autoFocus />
-        {canReveal && (
-          <MenuRow role="menuitem" onClick={() => {
-            setOpen(false)
-            void window.jaz?.fileActions.reveal(backendUrl, sessionId, path).catch((error: Error) => toast(error.message, 'danger'))
-          }}>
-            <span className="flex items-center gap-2"><FolderOpen size={15} aria-hidden />Open folder</span>
-          </MenuRow>
-        )}
-        <MenuRow role="menuitem" onClick={() => void exportFile()}>
-          <span className="flex items-center gap-2"><ExportIcon size={15} aria-hidden />{installedIOS ? 'Share file…' : 'Download file'}</span>
-        </MenuRow>
-      </div>
-    </Popover>
+    {app
+      ? <SaveAsAppMenu label="File actions" threadId={sessionId} source={app}>{rows}</SaveAsAppMenu>
+      : <MenuButton label="File actions">{rows}</MenuButton>}
     {shareOpen ? <ShareFileDialog sessionId={sessionId} path={path} onClose={() => setShareOpen(false)} /> : null}
   </>
 }

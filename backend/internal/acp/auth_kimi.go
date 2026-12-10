@@ -10,10 +10,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gluonfield/jaz/backend/internal/processenv"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/skills"
 	"github.com/pelletier/go-toml/v2"
-	"github.com/wins/jaz/backend/internal/processenv"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/skills"
 )
 
 var errKimiModelNotConfigured = errors.New("kimi sign-in did not finish configuring a model; sign in again")

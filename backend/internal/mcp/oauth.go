@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,26 +13,36 @@ import (
 	"strings"
 	"sync"
 
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/oauthbroker"
+	integrationoauth "github.com/gluonfield/jaz/backend/pkg/integrations/oauth"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/oauthbroker"
-	integrationoauth "github.com/wins/jaz/backend/pkg/integrations/oauth"
 	"golang.org/x/oauth2"
 )
 
-// errNeedsAuthorization is returned by a non-interactive handler when the server
-// demands authorization but we have no usable token. It lets the manager mark the
-// server as needing the user to sign in rather than reporting a generic error.
-var errNeedsAuthorization = errors.New("authorization required")
+const signInRequired = "Sign in required"
 
-// oauthHandler implements auth.OAuthHandler for a single MCP server. It is backed
-// by the persistent token store: TokenSource serves stored (refreshing) tokens, and
-// Authorize — only when interactive — runs the browser authorization-code flow and
-// persists the result.
+var errNeedsAuthorization = errors.New("MCP sign-in required. Open Settings → MCP to sign in")
+
+func isRejectedGrant(err error) bool {
+	var rejected *oauth2.RetrieveError
+	return errors.As(err, &rejected) && rejected.ErrorCode == "invalid_grant"
+}
+
+type oauthIdentity struct {
+	tokenID   string
+	serverURL string
+	oauth     mcpconfig.OAuthConfig
+}
+
+func oauthIdentityFor(server mcpconfig.Server) oauthIdentity {
+	return oauthIdentity{server.TokenID(), server.URL, server.OAuth}
+}
+
+// The MCP transport can refresh an existing grant or report an OAuth challenge.
+// Only an explicit sign-in can run the browser flow.
 type oauthHandler struct {
-	tokenID    string
-	serverURL  string
-	oauth      mcpconfig.OAuthConfig
+	oauthIdentity
 	store      integrationoauth.Store
 	httpClient *http.Client
 	guard      *integrationoauth.RefreshGuard
@@ -42,21 +51,13 @@ type oauthHandler struct {
 	broker      oauthbroker.Broker
 	fetch       codeFetcher
 
-	mu    sync.Mutex
-	mode  oauthMode
-	state authorizationState
+	mu       sync.Mutex
+	required *oauthChallenge
 }
 
 // codeFetcher directs the user through the authorization URL (e.g. opens a browser)
 // and returns the authorization code and state once the redirect arrives.
 type codeFetcher func(ctx context.Context, authURL string) (mcpconfig.AuthorizationResponse, error)
-
-type metadataDiscovery int
-
-const (
-	discoveryFromChallenge metadataDiscovery = iota
-	discoveryProactive
-)
 
 type oauthClientConfig struct {
 	clientID     string
@@ -66,38 +67,19 @@ type oauthClientConfig struct {
 	useBroker    bool
 }
 
-type oauthMode int
-
-const (
-	oauthModeBackground oauthMode = iota
-	oauthModeInteractive
-)
-
-type authorizationState int
-
-const (
-	authorizationIdle authorizationState = iota
-	authorizationRequired
-	authorizationComplete
-)
-
 func newOAuthHandler(server mcpconfig.Server, store integrationoauth.Store, httpClient *http.Client, guard *integrationoauth.RefreshGuard) *oauthHandler {
 	return &oauthHandler{
-		tokenID:    server.TokenID(),
-		serverURL:  server.URL,
-		oauth:      server.OAuth,
-		store:      store,
-		httpClient: httpClient,
-		guard:      guard,
-		mode:       oauthModeBackground,
-		state:      authorizationIdle,
+		oauthIdentity: oauthIdentityFor(server),
+		store:         store,
+		httpClient:    httpClient,
+		guard:         guard,
 	}
 }
 
 // TokenSource is rebuilt per call: the SDK passes the current connection's
 // context, and a source cached across a redial would refresh on a closed one.
 func (h *oauthHandler) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
-	if h.mode == oauthModeInteractive && !h.didAuthorize() {
+	if h.store == nil {
 		return nil, nil
 	}
 	src, err := (integrationoauth.Refresher{
@@ -112,31 +94,32 @@ func (h *oauthHandler) TokenSource(ctx context.Context) (oauth2.TokenSource, err
 	return src, err
 }
 
-func (h *oauthHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
-	defer resp.Body.Close()
-	defer io.Copy(io.Discard, resp.Body)
-
-	if h.mode != oauthModeInteractive {
-		h.markAuthorizationRequired()
-		return errNeedsAuthorization
-	}
-	if h.didAuthorize() {
-		return errors.New("MCP server rejected the new OAuth grant")
-	}
-
-	tok, err := h.runAuthorization(ctx, resp)
+func (h *oauthHandler) Authorize(_ context.Context, _ *http.Request, resp *http.Response) error {
+	_ = resp.Body.Close()
+	headers := resp.Header.Values("WWW-Authenticate")
+	challenge, err := parseOAuthChallenge(headers)
 	if err != nil {
 		return err
 	}
-	return h.saveToken(ctx, tok)
+	if challenge == nil {
+		if len(headers) != 0 || resp.StatusCode != http.StatusUnauthorized {
+			return fmt.Errorf("MCP server returned HTTP %d without an OAuth challenge", resp.StatusCode)
+		}
+		challenge = &oauthChallenge{}
+	}
+	return h.requireAuthorization(challenge)
 }
 
-func (h *oauthHandler) AuthorizeFromMetadata(ctx context.Context) error {
-	if h.mode != oauthModeInteractive {
-		h.markAuthorizationRequired()
-		return errNeedsAuthorization
+func (h *oauthHandler) authorize(ctx context.Context, challenge *oauthChallenge) error {
+	resource, err := h.protectedResourceMetadata(ctx, challenge)
+	if err != nil {
+		return err
 	}
-	tok, err := h.runAuthorizationWithChallenges(ctx, nil, discoveryProactive)
+	return h.authorizeResource(ctx, challenge, resource)
+}
+
+func (h *oauthHandler) authorizeResource(ctx context.Context, challenge *oauthChallenge, resource *oauthex.ProtectedResourceMetadata) error {
+	tok, err := h.runAuthorization(ctx, challenge, resource)
 	if err != nil {
 		return err
 	}
@@ -152,54 +135,29 @@ func (h *oauthHandler) saveToken(ctx context.Context, tok integrationoauth.Token
 	if h.guard != nil {
 		h.guard.Reset(h.tokenID)
 	}
-	h.mu.Lock()
-	h.state = authorizationComplete
-	h.mu.Unlock()
 	return nil
 }
 
-// needsAuthorization reports whether a failed connect was due to the server
-// requiring an authorization the non-interactive handler could not provide.
-func (h *oauthHandler) needsAuthorization() bool {
+func (h *oauthHandler) authorizationChallenge() *oauthChallenge {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.state == authorizationRequired
+	return h.required
 }
 
-func (h *oauthHandler) didAuthorize() bool {
+func (h *oauthHandler) requireAuthorization(challenge *oauthChallenge) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.state == authorizationComplete
-}
-
-func (h *oauthHandler) markAuthorizationRequired() {
-	h.mu.Lock()
-	h.state = authorizationRequired
-	h.mu.Unlock()
+	if h.required == nil || challenge.hasParameters() {
+		h.required = challenge
+	}
+	return errNeedsAuthorization
 }
 
 // runAuthorization performs the OAuth 2.0 authorization-code flow with PKCE.
 // It uses configured client credentials when present and otherwise follows MCP
 // client registration: a client ID metadata document, then dynamic registration.
-func (h *oauthHandler) runAuthorization(ctx context.Context, resp *http.Response) (integrationoauth.Token, error) {
+func (h *oauthHandler) runAuthorization(ctx context.Context, challenge *oauthChallenge, prm *oauthex.ProtectedResourceMetadata) (integrationoauth.Token, error) {
 	var zero integrationoauth.Token
-	challenges, err := oauthex.ParseWWWAuthenticate(resp.Header[http.CanonicalHeaderKey("WWW-Authenticate")])
-	if err != nil {
-		return zero, fmt.Errorf("parse WWW-Authenticate: %w", err)
-	}
-	return h.runAuthorizationWithChallenges(ctx, challenges, discoveryFromChallenge)
-}
-
-func (h *oauthHandler) runAuthorizationWithChallenges(ctx context.Context, challenges []oauthex.Challenge, discovery metadataDiscovery) (integrationoauth.Token, error) {
-	var zero integrationoauth.Token
-	prm, err := h.protectedResourceMetadata(ctx, challenges, discovery)
-	if err != nil {
-		return zero, err
-	}
-	if len(prm.AuthorizationServers) == 0 {
-		return zero, errors.New("server advertised no authorization servers")
-	}
-
 	asm, err := authorizationServerMetadata(ctx, prm.AuthorizationServers[0], h.httpClient)
 	if err != nil {
 		return zero, fmt.Errorf("authorization server metadata: %w", err)
@@ -208,7 +166,10 @@ func (h *oauthHandler) runAuthorizationWithChallenges(ctx context.Context, chall
 		return zero, errors.New("authorization server must advertise S256 PKCE support in its OAuth metadata")
 	}
 
-	scopes := scopesFromChallenges(challenges)
+	var scopes []string
+	if challenge != nil {
+		scopes = challenge.scopes
+	}
 	if len(scopes) == 0 && !h.oauth.UseAppScopes {
 		scopes = prm.ScopesSupported
 	}
@@ -401,81 +362,6 @@ func dynamicClientSecret(client oauthClientConfig) string {
 
 func (h *oauthHandler) exchangeContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, oauth2.HTTPClient, h.httpClient)
-}
-
-// protectedResourceMetadata discovers the protected resource metadata, trying the
-// URL from the WWW-Authenticate challenge, then the well-known locations, and
-// finally falling back to treating the server origin as the authorization server.
-func (h *oauthHandler) protectedResourceMetadata(ctx context.Context, challenges []oauthex.Challenge, discovery metadataDiscovery) (*oauthex.ProtectedResourceMetadata, error) {
-	for _, candidate := range protectedResourceMetadataURLs(resourceMetadataURLFromChallenges(challenges), h.serverURL) {
-		prm, err := oauthex.GetProtectedResourceMetadata(ctx, candidate.url, candidate.resource, h.httpClient)
-		if err != nil || prm == nil {
-			continue
-		}
-		if len(prm.AuthorizationServers) == 0 {
-			return nil, errors.New("protected resource metadata lists no authorization servers")
-		}
-		return prm, nil
-	}
-	if h.oauth.Issuer != "" {
-		return &oauthex.ProtectedResourceMetadata{
-			AuthorizationServers: []string{h.oauth.Issuer},
-			Resource:             h.serverURL,
-		}, nil
-	}
-	if discovery == discoveryProactive {
-		return nil, errors.New("server did not advertise OAuth protected resource metadata")
-	}
-	u, err := url.Parse(h.serverURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse server url: %w", err)
-	}
-	u.Path = ""
-	return &oauthex.ProtectedResourceMetadata{
-		AuthorizationServers: []string{u.String()},
-		Resource:             h.serverURL,
-	}, nil
-}
-
-type prmCandidate struct {
-	url      string
-	resource string
-}
-
-func protectedResourceMetadataURLs(metadataURL, resourceURL string) []prmCandidate {
-	var out []prmCandidate
-	if metadataURL != "" {
-		out = append(out, prmCandidate{url: metadataURL, resource: resourceURL})
-	}
-	ru, err := url.Parse(resourceURL)
-	if err != nil {
-		return out
-	}
-	mu := *ru
-	mu.Path = "/.well-known/oauth-protected-resource/" + strings.TrimLeft(ru.Path, "/")
-	out = append(out, prmCandidate{url: mu.String(), resource: resourceURL})
-	mu.Path = "/.well-known/oauth-protected-resource"
-	ru.Path = ""
-	out = append(out, prmCandidate{url: mu.String(), resource: ru.String()})
-	return out
-}
-
-func resourceMetadataURLFromChallenges(cs []oauthex.Challenge) string {
-	for _, c := range cs {
-		if u := c.Params["resource_metadata"]; u != "" {
-			return u
-		}
-	}
-	return ""
-}
-
-func scopesFromChallenges(cs []oauthex.Challenge) []string {
-	for _, c := range cs {
-		if c.Scheme == "bearer" && c.Params["scope"] != "" {
-			return strings.Fields(c.Params["scope"])
-		}
-	}
-	return nil
 }
 
 func randomState() (string, error) {

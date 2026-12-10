@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	"github.com/wins/jaz/backend/internal/serverconfig"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	"github.com/gluonfield/jaz/backend/internal/serverconfig"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestConnectionLinkUsesPublicURL(t *testing.T) {
@@ -49,6 +49,7 @@ func TestConnectionLinkFallsBackToRequestHost(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/v1/devices/connection-link", nil)
 	req = req.WithContext(deviceauth.WithPrincipal(req.Context(), deviceauth.Principal{Kind: deviceauth.PrincipalRoot}))
 	req.Host = "jaz.example.net:5299"
+	req.RemoteAddr = "127.0.0.1:41234"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	res := httptest.NewRecorder()
 	handler.ConnectionLink(res, req)

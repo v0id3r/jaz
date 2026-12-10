@@ -9,12 +9,12 @@ import (
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/worktrees"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/worktrees"
 )
 
 func (m *Manager) resume(ctx context.Context, ref string) (*jobState, error) {
@@ -26,19 +26,35 @@ func (m *Manager) resume(ctx context.Context, ref string) (*jobState, error) {
 		return nil, fmt.Errorf("active acp session not found: %s", ref)
 	}
 	defer m.resumeLocks.Lock(session.ID)()
-	return m.resumeLocked(ctx, session.ID)
+	return m.resumeLocked(ctx, session.ID, nil)
 }
 
 func (m *Manager) restart(ctx context.Context, stale *jobState) (*jobState, error) {
 	defer m.resumeLocks.Lock(stale.ID)()
-	if current := m.jobByID(stale.ID); current != nil && current != stale {
+	m.mu.RLock()
+	current, process := m.jobsByID[stale.ID], m.processes[stale.ID]
+	m.mu.RUnlock()
+	if current != nil && current != stale {
 		return current, nil
 	}
+	var auth *cloudLaunchAuth
+	if process != nil && process.cloudOAuth.version > 0 {
+		oauth := process.cloudOAuth
+		var rejectedVersion int64
+		if stale.claudeAuthFailed() {
+			rejectedVersion = oauth.version
+		}
+		var err error
+		auth, err = m.cloudLaunchAuth(sessioncontext.WithWorkspaceID(ctx, oauth.workspaceID), oauth.profileID, rejectedVersion)
+		if err != nil {
+			return nil, err
+		}
+	}
 	m.teardown(stale.ID)
-	return m.resumeLocked(ctx, stale.ID)
+	return m.resumeLocked(ctx, stale.ID, auth)
 }
 
-func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, err error) {
+func (m *Manager) resumeLocked(ctx context.Context, ref string, auth *cloudLaunchAuth) (_ *jobState, err error) {
 	ctx, finish, err := m.beginLaunch(ctx)
 	if err != nil {
 		return nil, err
@@ -59,11 +75,16 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 	if session.Runtime != storage.RuntimeACP || session.RuntimeRef == nil || session.RuntimeRef.Agent == "" {
 		return nil, fmt.Errorf("session %s is not acp-backed", ref)
 	}
+	if session.IsArchivedWorker() {
+		return nil, storage.ErrArchivedWorker
+	}
 	if err := worktrees.Ensure(ctx, m.store, m.cfg.Workspace, session); err != nil {
 		return nil, err
 	}
 	ctx = mcpsession.With(ctx, session.ID)
 	ctx = sessioncontext.WithSourceType(ctx, session.SourceType)
+	ctx = sessioncontext.WithWorkspaceID(ctx, session.WorkspaceID)
+	ctx = sessioncontext.WithSpaceID(ctx, m.projectOf(session))
 	mcpServerPolicy := effectiveMCPServerPolicy(session)
 	agentName := CanonicalAgentName(session.RuntimeRef.Agent)
 	sessionChanged := false
@@ -78,12 +99,9 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 		session.RuntimeRef.MCPServerPolicy = mcpServerPolicy
 		sessionChanged = true
 	}
-	cfg, ok, err := m.configuredAgent(agentName)
+	cfg, err := m.sessionAgentConfig(agentName, session.RuntimeRef.CloudCredentialProfileID)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("acp agent %q is not configured", agentName)
 	}
 	overview, err := m.store.LoadSessionOverviewEvents(session.ID)
 	if err != nil {
@@ -92,7 +110,7 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 	cfg.Model = strings.TrimSpace(session.Model)
 	cfg.ReasoningEffort = strings.TrimSpace(session.ReasoningEffort)
 	restoreConfiguredChoices(&cfg, overview)
-	if cfg.UsesModelProvider() {
+	if cfg.UsesModelProvider() && cfg.cloudCredentialProfileID == "" {
 		cfg.ModelProvider = strings.TrimSpace(session.ModelProvider)
 		cfg = cfg.NormalizeProviderModel(cfg.ModelProvider)
 		if err := m.validateAgentModelProvider(agentName, cfg); err != nil {
@@ -122,11 +140,17 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 			return nil, err
 		}
 	}
-	systemPromptExtensions, err := m.resumeSystemPromptExtensions(session)
+	turnContextExtensions, err := m.resumeTurnContextExtensions(session)
 	if err != nil {
 		return nil, err
 	}
-	ac, err := m.connect(ctx, agentName, cfg, cwd, session.RuntimeRef.ArtifactSurface, mcpServerPolicy, systemPromptExtensions)
+	if auth == nil || auth.initial.ID != cfg.cloudCredentialProfileID || auth.workspaceID != session.WorkspaceID {
+		auth, err = m.cloudLaunchAuth(ctx, cfg.cloudCredentialProfileID, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ac, err := m.connect(ctx, agentName, cfg, cwd, session.RuntimeRef.ArtifactSurface, mcpServerPolicy, auth)
 	if err != nil {
 		return nil, err
 	}
@@ -136,20 +160,10 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 			return nil, err
 		}
 	}
-	mcpRevision := m.mcpRevision()
-	acpSessionID, modes, loaded, err := m.restoreACPSession(ctx, ac, agentName, session, cfg, cwd, mcpServerPolicy, systemPromptExtensions)
+	acpSessionID, modes, loaded, err := m.restoreACPSession(ctx, ac, agentName, session, cfg, cwd, mcpServerPolicy)
 	if err != nil {
 		ac.close()
 		return nil, err
-	}
-	storedACP := session.RuntimeRef.SessionID
-	materializesOnPrompt := !loaded && sessionMaterializesOnPrompt(agentName, cfg)
-	if materializesOnPrompt && storedACP != "" {
-		session.RuntimeRef.SessionID = ""
-		sessionChanged = true
-	} else if !loaded && !materializesOnPrompt {
-		session.RuntimeRef.SessionID = acpSessionID
-		sessionChanged = true
 	}
 	if session.ModelProvider == "" {
 		session.ModelProvider = session.RuntimeRef.Agent
@@ -161,7 +175,18 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 			return nil, err
 		}
 	}
+	providerID := acpSessionID
+	if !loaded && sessionMaterializesOnPrompt(agentName, cfg) {
+		providerID = ""
+	}
+	if storedID := session.RuntimeRef.SessionID; storedID != providerID {
+		if updated, err := m.store.ReplaceRuntimeSessionID(session.ID, storedID, providerID); !updated {
+			ac.close()
+			return nil, errors.Join(err, fmt.Errorf("replace provider session %s of %s", storedID, session.ID))
+		}
+	}
 	job := newIdleJob(session, agentName, acpSessionID, cwd, modes)
+	job.turnContextExtensions = turnContextExtensions.Strings()
 	job.backgroundTasks = make(map[string]sessionevents.AgentTask)
 	for _, event := range overview {
 		if event.AgentTask != nil {
@@ -172,9 +197,6 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 	job.steerMethod = ac.steerMethod()
 	m.trackPromptSends(ac, job)
 	process := newAgentProcess(ac)
-	process.mcpPolicy = mcpServerPolicy
-	process.mcpRevision = mcpRevision
-	process.mcpRefresh = supportedMCPRefresh(ac.initRaw, mcpServerPolicy)
 	m.disconnectAgentWork(job)
 	if err := m.register(job, process); err != nil {
 		ac.close()
@@ -187,7 +209,7 @@ func (m *Manager) resumeLocked(ctx context.Context, ref string) (_ *jobState, er
 	return job, nil
 }
 
-func (m *Manager) resumeSystemPromptExtensions(session storage.Session) (promptmodule.Modules, error) {
+func (m *Manager) resumeTurnContextExtensions(session storage.Session) (promptmodule.Modules, error) {
 	if m.cfg.ResumePrompt == nil {
 		return nil, nil
 	}
@@ -200,10 +222,10 @@ func (m *Manager) resumeSystemPromptExtensions(session storage.Session) (promptm
 
 // session/resume restores provider state without replaying history. The job is
 // registered after the legacy session/load fallback so its replay is dropped.
-func (m *Manager) restoreACPSession(ctx context.Context, ac *agentConn, agentName string, session storage.Session, cfg AgentConfig, cwd, mcpServerPolicy string, systemPromptExtensions promptmodule.Modules) (string, ModeState, bool, error) {
+func (m *Manager) restoreACPSession(ctx context.Context, ac *agentConn, agentName string, session storage.Session, cfg AgentConfig, cwd, mcpServerPolicy string) (string, ModeState, bool, error) {
 	agentName = CanonicalAgentName(agentName)
 	if ac.protocol == protocolV2 {
-		return m.restoreACPSessionV2(ctx, ac, agentName, session, cfg, cwd, mcpServerPolicy, systemPromptExtensions)
+		return m.restoreACPSessionV2(ctx, ac, agentName, session, cfg, cwd, mcpServerPolicy)
 	}
 	storedID := session.RuntimeRef.SessionID
 	restoreMethod := sessionRestoreMethod(ac.initRaw)
@@ -211,7 +233,7 @@ func (m *Manager) restoreACPSession(ctx context.Context, ac *agentConn, agentNam
 		if restoreMethod == "" {
 			return "", ModeState{}, false, fmt.Errorf("agent %q cannot restore stored session %s", agentName, storedID)
 		}
-		meta, err := m.sessionRestoreMeta(ctx, agentName, cfg, cwd, session.RuntimeRef.ArtifactSurface, mcpServerPolicy, session.SourceType, systemPromptExtensions)
+		meta, err := m.sessionRestoreMeta(ctx, agentName, cfg, session.RuntimeRef.ArtifactSurface, mcpServerPolicy, session.SourceType)
 		if err != nil {
 			return "", ModeState{}, false, err
 		}
@@ -220,17 +242,19 @@ func (m *Manager) restoreACPSession(ctx context.Context, ac *agentConn, agentNam
 			systemPrompt, meta = sessionSystemPromptV1(meta)
 		}
 		raw, err := ac.peer.Call(ctx, restoreMethod, struct {
-			Meta         map[string]any           `json:"_meta,omitempty"`
-			Cwd          string                   `json:"cwd"`
-			MCPServers   []json.RawMessage        `json:"mcpServers"`
-			SessionID    acpschema.SessionID      `json:"sessionId"`
-			SystemPrompt *acpschema.SystemPrompt  `json:"systemPrompt,omitempty"`
+			Meta                  map[string]any          `json:"_meta,omitempty"`
+			Cwd                   string                  `json:"cwd"`
+			AdditionalDirectories []string                `json:"additionalDirectories,omitempty"`
+			MCPServers            []json.RawMessage       `json:"mcpServers"`
+			SessionID             acpschema.SessionID     `json:"sessionId"`
+			SystemPrompt          *acpschema.SystemPrompt `json:"systemPrompt,omitempty"`
 		}{
-			Meta:         meta,
-			Cwd:          cwd,
-			MCPServers:   m.mcpServersForAgent(m.mcpAuthContext(ctx, ac.sandboxed), ac.initRaw, mcpServerPolicy, agentName),
-			SessionID:    acpschema.SessionID(storedID),
-			SystemPrompt: systemPrompt,
+			Meta:                  meta,
+			Cwd:                   cwd,
+			AdditionalDirectories: m.additionalDirectories(ac.initRaw, session),
+			MCPServers:            ac.mcpServers,
+			SessionID:             acpschema.SessionID(storedID),
+			SystemPrompt:          systemPrompt,
 		})
 		if err == nil {
 			var resp acpschema.LoadSessionResponse
@@ -244,16 +268,19 @@ func (m *Manager) restoreACPSession(ctx context.Context, ac *agentConn, agentNam
 			}), cfg)
 			return storedID, modes, true, err
 		}
-		replaceable, inspectErr := m.replaceableUnmaterializedSession(session, agentName, cfg, err)
+		replaceable, inspectErr := m.replaceableMissingSession(session, agentName, cfg, err)
 		if inspectErr != nil {
 			return "", ModeState{}, false, inspectErr
 		}
 		if !replaceable {
+			if isMissingACPSession(err) {
+				return "", ModeState{}, false, fmt.Errorf("cannot resume ACP session %s: the agent no longer has its conversation history", storedID)
+			}
 			return "", ModeState{}, false, withSignInHint(fmt.Errorf("resume ACP session %s: %w", storedID, err))
 		}
-		m.log.Warn("replacing unmaterialized agent session", "agent", agentName, "session", session.ID, "acp_session", storedID)
+		m.log.Warn("replacing missing agent session without transcript", "agent", agentName, "session", session.ID, "acp_session", storedID)
 	}
-	acpSession, err := m.newACPSession(ctx, ac, agentName, cfg, cwd, session, systemPromptExtensions)
+	acpSession, err := m.newACPSession(ctx, ac, agentName, cfg, cwd, session)
 	if err != nil {
 		return "", ModeState{}, false, err
 	}
@@ -261,10 +288,9 @@ func (m *Manager) restoreACPSession(ctx context.Context, ac *agentConn, agentNam
 	return string(acpSession.response.SessionID), modes, false, err
 }
 
-func (m *Manager) replaceableUnmaterializedSession(session storage.Session, agentName string, cfg AgentConfig, loadErr error) (bool, error) {
-	var rpcErr *jsonrpc.Error
-	if !sessionMaterializesOnPrompt(agentName, cfg) ||
-		!errors.As(loadErr, &rpcErr) || rpcErr.Code != int(acpschema.ErrorCode32002) {
+func (m *Manager) replaceableMissingSession(session storage.Session, agentName string, cfg AgentConfig, loadErr error) (bool, error) {
+	rpcErr, ok := errors.AsType[*jsonrpc.Error](loadErr)
+	if !isMissingACPSession(loadErr) && (!ok || rpcErr.Code != int(acpschema.ErrorCode32002) || !sessionMaterializesOnPrompt(agentName, cfg)) {
 		return false, nil
 	}
 	hasTranscript, err := m.store.HasAgentTranscript(session.ID)
@@ -272,4 +298,13 @@ func (m *Manager) replaceableUnmaterializedSession(session storage.Session, agen
 		return false, fmt.Errorf("inspect ACP session transcript: %w", err)
 	}
 	return !hasTranscript, nil
+}
+
+func isMissingACPSession(err error) bool {
+	rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
+	if !ok || rpcErr.Code != int(acpschema.ErrorCode32602) {
+		return false
+	}
+	message, _, _ := strings.Cut(rpcErr.Message, ":")
+	return strings.EqualFold(message, "Session not found")
 }

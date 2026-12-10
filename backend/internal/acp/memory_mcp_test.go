@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpsession"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 )
 
 func TestMCPServersForAgentUsesConfiguredStore(t *testing.T) {
-	m := &Manager{cfg: Config{MCPStore: staticMCPServerStore{servers: []mcpconfig.Server{{
+	m := &Manager{cfg: Config{MCPServers: staticMCPServerStore{servers: []mcpconfig.Server{{
 		ID:        "jaztools",
 		Name:      "jaztools",
 		Transport: mcpconfig.TransportStreamableHTTP,
@@ -62,7 +62,7 @@ func TestMCPServersForAgentUsesConfiguredStore(t *testing.T) {
 
 func TestMCPServersForJaztoolsOnlyPolicyOnlyExposesJaztools(t *testing.T) {
 	m := &Manager{
-		cfg: Config{MCPStore: staticMCPServerStore{servers: []mcpconfig.Server{
+		cfg: Config{MCPServers: staticMCPServerStore{servers: []mcpconfig.Server{
 			{
 				ID:        "docs",
 				Name:      "Docs",
@@ -109,7 +109,7 @@ func TestMCPServersForJaztoolsOnlyPolicyOnlyExposesJaztools(t *testing.T) {
 }
 
 func TestDeferredToolsGateOnlyJazOwnedMCPConnections(t *testing.T) {
-	m := &Manager{cfg: Config{MCPStore: staticMCPServerStore{servers: []mcpconfig.Server{
+	m := &Manager{cfg: Config{MCPServers: staticMCPServerStore{servers: []mcpconfig.Server{
 		{ID: "jaztools", Name: "jaztools", Transport: mcpconfig.TransportStreamableHTTP, URL: "http://127.0.0.1:5299/mcp/jaztools", Enabled: true},
 		{ID: "jaz_mcp", Name: "jaz_mcp", Transport: mcpconfig.TransportStreamableHTTP, URL: "http://127.0.0.1:5299/mcp/proxy", Enabled: true},
 		{ID: "external", Name: "external", Transport: mcpconfig.TransportStreamableHTTP, URL: "https://example.test/tools", Enabled: true},

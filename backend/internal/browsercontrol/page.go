@@ -3,17 +3,18 @@ package browsercontrol
 import (
 	"context"
 	"fmt"
-	"github.com/wins/jaz/backend/internal/desktopbridge"
+	"github.com/gluonfield/jaz/backend/internal/desktopbridge"
 	"sync"
 )
 
 const defaultScrollAmount = 800
 
 type browserPage struct {
-	ax        axState
-	conn      *desktopbridge.Conn
-	opMu      sync.Mutex
-	contextID int64
+	ax            axState
+	conn          *desktopbridge.Conn
+	opMu          sync.Mutex
+	contextID     int64
+	redactedNodes map[string]map[int64]bool
 }
 
 func (page *browserPage) call(ctx context.Context, input ActionInput) (ActionOutput, error) {

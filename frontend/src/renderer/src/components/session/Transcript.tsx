@@ -13,10 +13,12 @@ import {
   type TimelineItem,
 } from './timeline'
 import { useHistoryWindow } from '@/components/session/useHistoryWindow'
+import { useEasedHeight } from '@/lib/hooks/useEasedHeight'
 import type { HistoryPaging } from '@/lib/hooks/useSessionHistory'
 import { SpokenReply } from '@/components/session/SpokenReply'
 import { ActivityBlock } from './ActivityBlock'
 import { isRunningToolStatus } from './toolPresentation'
+import { AppDeliverableCard } from './AppDeliverableCard'
 import { Bubble } from './Bubble'
 import { LiveEvent } from './LiveEvent'
 import type { SessionErrorAction } from './SessionErrorNotice'
@@ -74,11 +76,24 @@ function WorkSection({
   )
 }
 
+// The latest turn grows on a spring, so the status line under it glides down as
+// lines and tool rows arrive. Its box reaches 4px below the turn, which keeps a
+// focus ring on the last row inside the clip.
+function Turn({ latest, children }: { latest: boolean; children: ReactNode }) {
+  const box = useEasedHeight(latest)
+  return (
+    <div ref={box} className="-mb-1">
+      <div className="flex flex-col gap-4 pb-1">{children}</div>
+    </div>
+  )
+}
+
 function itemKey(item: TimelineItem): string {
   switch (item.kind) {
     case 'message':
       return `message-${item.message.seq}`
     case 'activity':
+    case 'app':
       return item.key
     case 'event':
       return `event-${stableEventKey(item.event, item.eventIndex)}`
@@ -112,7 +127,7 @@ export const Transcript = memo(function Transcript({
   groupTurns = false,
   working = false,
   findActive = false,
-  revealSeq,
+  revealAll = false,
   tail,
   errorAction,
   onApprovePlan,
@@ -127,8 +142,8 @@ export const Transcript = memo(function Transcript({
   groupTurns?: boolean
   working?: boolean
   findActive?: boolean
-  // A jump target outside the rendered window: drop the window so it exists.
-  revealSeq?: number
+  // A jump target may lie outside the rendered window: drop the window so it exists.
+  revealAll?: boolean
   // in-flight live exchange, rendered between history and anchored live state
   tail?: ReactNode
   errorAction?: SessionErrorAction
@@ -181,13 +196,13 @@ export const Transcript = memo(function Transcript({
     },
     paging,
     // A find or a jump target must be able to land anywhere in the history.
-    showAll: findActive || Boolean(revealSeq),
+    showAll: findActive || revealAll,
   })
   const visibleChronological = chronological.slice(historyStart)
   const visibleTurns = turns.slice(historyStart)
   const errorActionEventIndex = errorAction ? trailingErrorEventIndex(chronological, anchored) : undefined
 
-  const historySentinel = <div ref={sentinelRef} className="pointer-events-none absolute inset-x-0 top-0 h-px" aria-hidden />
+  const historySentinel = <div ref={sentinelRef} className="pointer-events-none absolute inset-x-0 top-0 h-px [overflow-anchor:none]" aria-hidden />
 
   const renderItem = (item: TimelineItem, options: RenderOptions = {}): ReactNode => {
     const showAssistantCopy = options.showAssistantCopy ?? true
@@ -218,6 +233,8 @@ export const Transcript = memo(function Transcript({
             revealTools={options.revealTools}
           />
         )
+      case 'app':
+        return <AppDeliverableCard key={itemKey(item)} call={item.call} />
       case 'event': {
         if (item.collapseVoice && item.event.voice) {
           return <SpokenReply key={itemKey(item)} voice={item.event.voice} findActive={findActive} showCopy={showAssistantCopy} />
@@ -309,9 +326,9 @@ export const Transcript = memo(function Transcript({
         }
         resultCards.forEach((item) => sections.push(renderItem(item)))
         return (
-          <div key={itemKey(turn.opener ?? turn.items[0])} className="flex flex-col gap-4">
+          <Turn key={itemKey(turn.opener ?? turn.items[0])} latest={turnIndex === turns.length - 1}>
             {sections}
-          </div>
+          </Turn>
         )
       })}
       {tail}

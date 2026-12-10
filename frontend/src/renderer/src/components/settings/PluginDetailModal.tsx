@@ -1,10 +1,12 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowDownToLine, Check, Copy, ExternalLink, Loader2, Plug, Plus, QrCode, RefreshCw, Trash2, Unplug } from 'lucide-react'
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, type ReactNode, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Modal } from '@/components/ui/Modal'
+import { Switch } from '@/components/ui/Switch'
 import { useToast } from '@/components/ui/toast'
+import { githubRepoWebUrl } from '@/lib/api/cloudGitHub'
 import {
   savePluginConfig,
   type IntegrationConnectionAccount,
@@ -24,27 +26,39 @@ import { PluginAvatar } from './PluginVisuals'
 
 export function PluginDetailModal({
   plugin,
+  canManage = true,
+  canDisconnect = true,
+  canToggleEnabled = false,
+  togglingEnabled = false,
   connecting,
   disconnectingAccountID,
   installing,
   updating,
   removing,
+  extraContent,
   onClose,
   onConnect,
   onDisconnect,
+  onToggleEnabled,
   onInstall,
   onUpdate,
   onRemove,
 }: {
   plugin: Plugin | null
+  canManage?: boolean
+  canDisconnect?: boolean
+  canToggleEnabled?: boolean
+  togglingEnabled?: boolean
   connecting: boolean
   disconnectingAccountID?: string
   installing: boolean
   updating: boolean
   removing: boolean
+  extraContent?: ReactNode
   onClose: () => void
   onConnect: (plugin: Plugin) => void
   onDisconnect: (accountID: string) => void
+  onToggleEnabled?: (plugin: Plugin, enabled: boolean) => void
   onInstall: (plugin: Plugin) => void
   onUpdate: (plugin: Plugin) => void
   onRemove: (plugin: Plugin) => void
@@ -61,7 +75,7 @@ export function PluginDetailModal({
   const singleConnectedAccount =
     plugin.auth?.connected && !plugin.auth.multi_account && accounts.length === 1 ? accounts[0] : null
   const isRemoteMCPOnly = Boolean(plugin.auth && !hasSkills && !(plugin.views?.length ?? 0))
-  const canRemove = plugin.installed && plugin.origin !== 'builtin' && !isRemoteMCPOnly
+  const canRemove = canManage && plugin.installed && plugin.origin !== 'builtin' && !isRemoteMCPOnly
 
   return (
     <Modal open onClose={onClose} title={plugin.display_name} size="wide" chromeless>
@@ -69,7 +83,7 @@ export function PluginDetailModal({
         <div className="flex items-start justify-between gap-4">
           <PluginAvatar plugin={plugin} size="lg" />
           <div className="flex items-center gap-2">
-            {plugin.installed && plugin.source ? (
+            {canManage && !canToggleEnabled && plugin.installed && plugin.source ? (
               <Button variant="secondary" size="sm" disabled={updating || removing} onClick={() => onUpdate(plugin)}>
                 <RefreshCw size={13} className={updating ? 'animate-spin' : undefined} />
                 {updating ? 'Updating…' : plugin.source.update_available ? 'Update' : 'Check update'}
@@ -100,7 +114,7 @@ export function PluginDetailModal({
             ) : null}
           </div>
 
-          {singleConnectedAccount ? (
+          {singleConnectedAccount && canDisconnect ? (
             <Button
               variant="secondary"
               size="lg"
@@ -111,9 +125,19 @@ export function PluginDetailModal({
               {disconnectingAccountID === singleConnectedAccount.id ? <Loader2 size={14} className="animate-spin" /> : <Unplug size={14} />}
               {disconnectingAccountID === singleConnectedAccount.id ? 'Disconnecting…' : 'Disconnect'}
             </Button>
-          ) : plugin.auth ? (
+          ) : singleConnectedAccount ? null : plugin.auth ? (
             <ConnectButton plugin={plugin} connecting={connecting} onConnect={() => onConnect(plugin)} />
-          ) : !plugin.installed ? (
+          ) : canToggleEnabled && plugin.installed && onToggleEnabled ? (
+            <div className="flex shrink-0 items-center gap-2 pt-1 text-[13px] text-ink-2">
+              <Switch
+                checked={plugin.enabled}
+                disabled={togglingEnabled}
+                aria-label={`Enable ${plugin.display_name}`}
+                onChange={(next) => onToggleEnabled(plugin, next)}
+              />
+              <span>{plugin.enabled ? 'Enabled' : 'Disabled'}</span>
+            </div>
+          ) : canManage && !plugin.installed ? (
             <Button variant="primary" size="lg" disabled={installing} onClick={() => onInstall(plugin)} className="shrink-0">
               {installing ? <Loader2 size={14} className="animate-spin" /> : <ArrowDownToLine size={14} />}
               {installing ? 'Installing…' : 'Install'}
@@ -126,10 +150,12 @@ export function PluginDetailModal({
         {hasAccounts ? (
           <AccountsSection
             accounts={accounts}
+            canDisconnect={canDisconnect}
             disconnectingAccountID={disconnectingAccountID}
             onDisconnect={onDisconnect}
           />
         ) : null}
+        {extraContent}
         {hasConfig ? <ConfigSection key={plugin.id} plugin={plugin} variables={plugin.config_variables!} /> : null}
         {hasPrompts ? <SuggestedPromptsSection prompts={plugin.suggested_prompts!} /> : null}
         {hasSkills ? (
@@ -218,10 +244,12 @@ function ConnectButton({
 
 function AccountsSection({
   accounts,
+  canDisconnect = true,
   disconnectingAccountID,
   onDisconnect,
 }: {
   accounts: IntegrationConnectionAccount[]
+  canDisconnect?: boolean
   disconnectingAccountID?: string
   onDisconnect: (accountID: string) => void
 }) {
@@ -237,14 +265,16 @@ function AccountsSection({
                 <p className="truncate text-[13px] font-medium text-ink">{accountLabel(account)}</p>
                 {detail ? <p className="truncate text-[12px] text-ink-3">{detail}</p> : null}
               </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={disconnectingAccountID === account.id}
-                onClick={() => onDisconnect(account.id)}
-              >
-                {disconnectingAccountID === account.id ? 'Disconnecting…' : 'Disconnect'}
-              </Button>
+              {canDisconnect ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={disconnectingAccountID === account.id}
+                  onClick={() => onDisconnect(account.id)}
+                >
+                  {disconnectingAccountID === account.id ? 'Disconnecting…' : 'Disconnect'}
+                </Button>
+              ) : null}
             </div>
           )
         })}
@@ -333,19 +363,45 @@ function SuggestedPromptsSection({ prompts }: { prompts: string[] }) {
   )
 }
 
+function webURL(value?: string): URL | undefined {
+  const url = value && URL.parse(value)
+  if (url && (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) {
+    return url
+  }
+}
+
+function repositoryHref(value?: string): string | undefined {
+  if (!value) return
+  const url = webURL(githubRepoWebUrl(value) || value
+    .replace(/^git\+(?=https?:)/i, '')
+    .replace(/^(?:git@github\.com:|ssh:\/\/git@github\.com\/)/i, 'https://github.com/'))
+  if (url?.host === 'github.com' && /^\/[^/]+\/[^/]+\/?$/.test(url.pathname)) {
+    url.pathname = url.pathname.replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase()
+  }
+  return url?.href
+}
+
+function pluginSourceDetail(plugin: Plugin, homepage?: string): { value: string; href?: string } {
+  if (plugin.origin === 'builtin') return { value: 'Built-in' }
+  const install = plugin.source
+  const installedFrom = repositoryHref(install?.repository)
+  const upstream = repositoryHref(plugin.repository)
+  const href = (upstream !== installedFrom ? upstream : undefined) || homepage || installedFrom
+  const value = href?.replace(/^https?:\/\//, '') || install?.repository || plugin.origin
+  if (!install || href !== installedFrom) return { value, href }
+  const ref = install.ref ? `@${install.ref}` : ''
+  const commit = install.commit ? ` (${install.commit.slice(0, 8)})` : ''
+  return { value: `${value}${ref}${commit}`, href }
+}
+
 function InformationSection({ plugin }: { plugin: Plugin }) {
+  const homepage = webURL(plugin.homepage)?.href
+  const source = pluginSourceDetail(plugin, homepage)
   const rows: { label: string; value: string; href?: string }[] = []
-  if (plugin.author) rows.push({ label: 'Author', value: plugin.author, href: plugin.author_url })
+  if (plugin.author) rows.push({ label: 'Author', value: plugin.author, href: webURL(plugin.author_url)?.href })
   if (plugin.category) rows.push({ label: 'Category', value: categoryLabel(plugin.category) })
-  rows.push({
-    label: 'Source',
-    value: plugin.origin === 'builtin'
-      ? 'Built-in'
-      : plugin.source
-        ? `${plugin.source.repository}${plugin.source.ref ? `@${plugin.source.ref}` : ''}${plugin.source.commit ? ` (${plugin.source.commit.slice(0, 8)})` : ''}`
-        : plugin.repository || plugin.origin,
-  })
-  if (plugin.homepage) rows.push({ label: 'Homepage', value: plugin.homepage, href: plugin.homepage })
+  rows.push({ label: 'Source', ...source })
+  if (homepage && homepage !== source.href) rows.push({ label: 'Homepage', value: homepage, href: homepage })
 
   return (
     <section className="space-y-2.5">
@@ -354,16 +410,23 @@ function InformationSection({ plugin }: { plugin: Plugin }) {
         {rows.map((row) => (
           <div key={row.label} className="min-w-0">
             <dt className="text-ink-3">{row.label}</dt>
-            <dd className="mt-0.5 truncate text-ink">
+            <dd className="mt-0.5 text-ink [overflow-wrap:anywhere]">
               {row.href ? (
-                <button
-                  type="button"
-                  onClick={() => openExternal(row.href!)}
-                  className="inline-flex max-w-full items-center gap-1 truncate text-ink hover:underline"
+                <a
+                  href={row.href}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={row.href}
+                  onClick={(event) => {
+                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                    event.preventDefault()
+                    openExternal(event.currentTarget.href)
+                  }}
+                  className="inline-flex max-w-full items-baseline gap-1 text-ink hover:underline"
                 >
-                  <span className="truncate">{row.value}</span>
-                  <ExternalLink size={11} className="shrink-0 text-ink-3" />
-                </button>
+                  <span>{row.value}</span>
+                  <ExternalLink aria-hidden size={11} className="shrink-0 text-ink-3" />
+                </a>
               ) : (
                 row.value
               )}

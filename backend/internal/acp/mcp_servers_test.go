@@ -6,15 +6,15 @@ import (
 	"strings"
 	"testing"
 
-	mcpconfig "github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/mcpsession"
+	mcpconfig "github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
 )
 
 type staticMCPServerStore struct {
 	servers []mcpconfig.Server
 }
 
-func (s staticMCPServerStore) ListMCPServers() ([]mcpconfig.Server, error) {
+func (s staticMCPServerStore) ListMCPServersForSession(string) ([]mcpconfig.Server, error) {
 	return append([]mcpconfig.Server(nil), s.servers...), nil
 }
 

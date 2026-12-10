@@ -8,10 +8,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/connections"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
-	"github.com/wins/jaz/backend/internal/visualize"
+	"github.com/gluonfield/jaz/backend/internal/connections"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
 )
 
 func TestBuilderPicksUpEditsWithoutRestart(t *testing.T) {
@@ -22,12 +27,12 @@ func TestBuilderPicksUpEditsWithoutRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prompt, "## SOUL.md\n\n(empty)") {
-		t.Fatalf("empty root should render SOUL.md as (empty):\n%s", prompt)
+	if !strings.Contains(prompt, "## AGENTS.md\n\n(empty)") {
+		t.Fatalf("empty root should render AGENTS.md as (empty):\n%s", prompt)
 	}
 
 	// Files created after the builder exists must appear on the next call.
-	write(t, root, "SOUL.md", "be kind")
+	write(t, root, "AGENTS.md", "be kind")
 	skillDir := filepath.Join(root, "skills", "deploy")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -44,7 +49,7 @@ func TestBuilderPicksUpEditsWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(prompt, "be kind") {
-		t.Fatalf("SOUL.md edit not picked up:\n%s", prompt)
+		t.Fatalf("AGENTS.md edit not picked up:\n%s", prompt)
 	}
 	if !strings.Contains(prompt, "<name>deploy</name>") {
 		t.Fatalf("new skill not picked up:\n%s", prompt)
@@ -61,13 +66,13 @@ func TestBuilderPicksUpEditsWithoutRestart(t *testing.T) {
 	}
 
 	// And edits to existing files replace the old content.
-	write(t, root, "SOUL.md", "be bold")
+	write(t, root, "AGENTS.md", "be bold")
 	prompt, err = builder.SystemPrompt()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(prompt, "be bold") || strings.Contains(prompt, "be kind") {
-		t.Fatalf("SOUL.md rewrite not picked up:\n%s", prompt)
+		t.Fatalf("AGENTS.md rewrite not picked up:\n%s", prompt)
 	}
 }
 
@@ -90,7 +95,6 @@ func TestBuilderACPPrompt(t *testing.T) {
 	root := t.TempDir()
 	memoryRoot := t.TempDir()
 	write(t, root, "AGENTS.md", "save durable facts with jazmem")
-	write(t, root, "SOUL.md", "be kind")
 	write(t, memoryRoot, "LONG_TERM.md", "- Goal: $5m.")
 	skillDir := filepath.Join(root, "skills", "deploy")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
@@ -120,9 +124,7 @@ func TestBuilderACPPrompt(t *testing.T) {
 		filepath.Join(root, "workspaces", "default", ".worktrees"),
 		"## AGENTS.md",
 		"save durable facts with jazmem",
-		"## SOUL.md",
-		"be kind",
-		"separate Jaz agent session using one of: `codex`",
+		"Available Jaz agents, choose one of: `codex`",
 		"## memory/LONG_TERM.md",
 		"- Goal: $5m.",
 		"<name>deploy</name>",
@@ -140,7 +142,7 @@ func TestBuilderACPPrompt(t *testing.T) {
 	if strings.Contains(prompt, "You are Jaz") {
 		t.Fatalf("acp prompt must not contain the coordinator identity:\n%s", prompt)
 	}
-	mobilePrompt, err := NewBuilder(root, "", memoryRoot, func() bool { return true }).WithAgents(staticAgentNames{names: []string{"codex"}}).ACPPromptForContext(sessioncontext.WithClientPlatform(context.Background(), "mobile"), cwd, string(visualize.SurfaceChat))
+	mobilePrompt, err := NewBuilder(root, "", memoryRoot, func() bool { return true }).WithAgents(staticAgentNames{names: []string{"codex"}}).previewACP(sessioncontext.WithClientPlatform(context.Background(), "mobile"), cwd, string(visualize.SurfaceChat))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,8 +162,8 @@ func TestBuilderACPPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(empty, "## AGENTS.md\n\n(empty)") || !strings.Contains(empty, "## SOUL.md\n\n(empty)") {
-		t.Fatalf("empty root must still render the platform with (empty) files:\n%s", empty)
+	if !strings.Contains(empty, "## AGENTS.md\n\n(empty)") || strings.Contains(empty, "## SOUL.md") {
+		t.Fatalf("empty root must still render the platform with (empty) AGENTS.md and no SOUL.md:\n%s", empty)
 	}
 }
 
@@ -291,7 +293,7 @@ func (failingAgentNames) EnabledAgentNames() ([]string, error) {
 func TestBuilderCanvasPromptNamesTheThreadsBoard(t *testing.T) {
 	root := t.TempDir()
 	builder := NewBuilder(root, "", t.TempDir(), func() bool { return false })
-	prompt, err := builder.ACPPromptForContext(mcpsession.With(context.Background(), "thread-1"), root, string(visualize.SurfaceCanvas))
+	prompt, err := builder.previewACP(mcpsession.With(context.Background(), "thread-1"), root, string(visualize.SurfaceCanvas))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,10 +301,133 @@ func TestBuilderCanvasPromptNamesTheThreadsBoard(t *testing.T) {
 	if !strings.Contains(prompt, "## Canvas") || !strings.Contains(prompt, board) {
 		t.Fatalf("canvas prompt should name %s:\n%s", board, prompt)
 	}
-	if strings.Contains(prompt, "visualise_show_widget") {
+	if strings.Contains(prompt, "show_artifact") {
 		t.Fatal("a canvas thread has no transcript for inline artifacts")
 	}
-	if _, err := builder.ACPPromptForContext(context.Background(), root, string(visualize.SurfaceCanvas)); err == nil {
+	if _, err := builder.previewACP(context.Background(), root, string(visualize.SurfaceCanvas)); err == nil {
 		t.Fatal("a canvas prompt without a session id must fail rather than name a shared board")
+	}
+}
+
+type memoryInstructionStore struct {
+	docs map[instructions.Key]instructions.Document
+}
+
+func (m *memoryInstructionStore) Get(_ context.Context, key instructions.Key) (instructions.Document, error) {
+	if doc, ok := m.docs[key]; ok {
+		return doc, nil
+	}
+	return instructions.Document{Key: key}, nil
+}
+
+func (m *memoryInstructionStore) Save(_ context.Context, key instructions.Key, content, expectedVersion string) (instructions.Document, error) {
+	cur := m.docs[key]
+	if cur.Version != expectedVersion {
+		return cur, instructions.ErrConflict
+	}
+	doc := instructions.Document{Key: key, Content: content, Version: instructions.Digest([]byte(content))}
+	m.docs[key] = doc
+	return doc, nil
+}
+
+func TestBuilderWithInstructionsAndCloudPromptMode(t *testing.T) {
+	store := &memoryInstructionStore{
+		docs: map[instructions.Key]instructions.Document{
+			{OrgID: "org-1", Scope: instructions.ScopeOrg, ScopeID: "org-1", Kind: instructions.KindAgents}:     {Content: "Org rule: never leak customer data."},
+			{OrgID: "org-1", Scope: instructions.ScopeSpace, ScopeID: "space-9", Kind: instructions.KindAgents}: {Content: "Space rule: cite tender clauses."},
+			{OrgID: "org-1", Scope: instructions.ScopeUser, ScopeID: "user-42", Kind: instructions.KindAgents}:  {Content: "User rule: keep replies concise."},
+			{OrgID: "org-1", Scope: instructions.ScopeBot, ScopeID: "bot-7", Kind: instructions.KindBots}:       {Content: "Coordinate specialist workers."},
+		},
+	}
+
+	builder := NewBuilder("", "/workspace", "", nil).
+		WithInstructions(store).
+		WithCloud(CloudScope{OrgID: "org-1", UserID: "user-42"})
+
+	prompt, err := builder.previewACP(sessioncontext.WithSpaceID(context.Background(), "space-9"), "/workspace", string(visualize.SurfaceChat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOrder(t, prompt,
+		"## Instructions",
+		"`instruction_get`",
+		"`instruction_update`",
+		"`instruction_propose`",
+		"## Org AGENTS.md\n\nOrg rule: never leak customer data.",
+		"## AGENTS.md\n\nUser rule: keep replies concise.",
+		"## Project",
+		"`read_project_file`",
+		"### Project instructions\n\nSpace rule: cite tender clauses.",
+		"### Project memory\n\n(empty)",
+		"Current working directory: /workspace",
+	)
+	for _, reject := range []string{"## Runtime paths", "~/.jaz/workspaces/default", "## SOUL.md", "Project memory lives at"} {
+		if strings.Contains(prompt, reject) {
+			t.Fatalf("cloud prompt must not contain %q:\n%s", reject, prompt)
+		}
+	}
+
+	botCtx := sessioncontext.WithSourceType(WithCloudScope(context.Background(), CloudScope{BotID: "bot-7"}), storage.SourceBot)
+	botPrompt, err := builder.previewACP(botCtx, "/workspace", string(visualize.SurfaceChat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"## Org AGENTS.md\n\nOrg rule: never leak customer data.",
+		"## BOTS.md",
+		"Read with `instruction_get` and save lasting bot coordination policy with `instruction_update`",
+		"Coordinate specialist workers.",
+	} {
+		if !strings.Contains(botPrompt, want) {
+			t.Fatalf("cloud bot prompt missing %q:\n%s", want, botPrompt)
+		}
+	}
+	if strings.Contains(botPrompt, "/BOTS.md") {
+		t.Fatalf("cloud bot prompt must not reference local disk BOTS.md path:\n%s", botPrompt)
+	}
+
+	if _, err := NewBuilder("", "/workspace", "", nil).WithCloud(CloudScope{OrgID: "org-1"}).ACPPrompt("/workspace"); err == nil {
+		t.Fatal("cloud mode without an instructions store must fail fast")
+	}
+}
+
+func TestBuilderLoadsLocalProjectSection(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	service := projects.New(runtimefiles.New(root), nil, sessionevents.New())
+	project, err := service.Create(t.Context(), projects.Project{Name: "Tenders"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := instructions.NewLocalFSStore(root, instructions.WithProjectHomeResolver(service.Dir))
+	key := instructions.Key{Scope: instructions.ScopeSpace, ScopeID: project.ID, Kind: instructions.KindAgents}
+	if _, err := store.Save(ctx, key, "Cite tender clauses.", ""); err != nil {
+		t.Fatal(err)
+	}
+	key.Kind = instructions.KindShortTerm
+	if _, err := store.Save(ctx, key, "Bid due Friday.", ""); err != nil {
+		t.Fatal(err)
+	}
+	builder := NewBuilder(root, "", "", nil).WithInstructions(store)
+
+	prompt, err := builder.previewACP(sessioncontext.WithSpaceID(ctx, project.ID), "/work", string(visualize.SurfaceChat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOrder(t, prompt,
+		"## AGENTS.md",
+		"## Project",
+		"`search_project_files`",
+		"### Project instructions\n\nCite tender clauses.",
+		"### Project memory\n\nBid due Friday.",
+		"Project memory lives at "+filepath.Join(root, "projects", project.ID, "SHORT_TERM.md"),
+	)
+
+	gone, err := builder.previewACP(sessioncontext.WithSpaceID(ctx, "prj_0123456789abcdef"), "/work", string(visualize.SurfaceChat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gone, "## Project") {
+		t.Fatalf("a deleted project must add no section:\n%s", gone)
 	}
 }

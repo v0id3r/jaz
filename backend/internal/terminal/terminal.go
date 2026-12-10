@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/creack/pty"
-	"github.com/wins/jaz/backend/internal/sandbox"
-	"github.com/wins/jaz/backend/internal/shellcmd"
+	"github.com/gluonfield/jaz/backend/internal/sandbox"
+	"github.com/gluonfield/jaz/backend/internal/shellcmd"
 )
 
 const defaultReplayBytes = 128 * 1024
@@ -81,14 +81,6 @@ func (m *Manager) Open(id, cwd string, size Size) (*Session, error) {
 		return nil, err
 	}
 	m.sessions[id] = session
-	return session, nil
-}
-
-func OpenCommand(cmd *exec.Cmd, size Size) (*Session, error) {
-	session := newSession(cmd.Dir, defaultReplayBytes, sandbox.Local{}, nil)
-	if err := session.start(cmd, size); err != nil {
-		return nil, err
-	}
 	return session, nil
 }
 

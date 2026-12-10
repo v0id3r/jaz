@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type contentState struct {
@@ -33,7 +33,7 @@ func (s *Service) process(ctx context.Context, event sessionevents.Event) error 
 	if !s.Enabled() && !s.listening() {
 		return nil
 	}
-	event.NormalizePayload()
+	sessionevents.NormalizeStoredPayload(&event)
 	if event.Type == sessionevents.TypeRoomMessage && (event.RoomMessage == nil || event.RoomMessage.Speaker != "bot") {
 		return nil
 	}

@@ -8,7 +8,7 @@ import (
 
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 )
 
 func modeStateFromACP(state *acpschema.SessionModeState) ModeState {
@@ -110,10 +110,9 @@ func (m *Manager) ensureTurnModeConfig(ctx context.Context, job *jobState, modes
 func (m *Manager) applyTurnConfig(ctx context.Context, job *jobState, configID, value string) error {
 	job.mu.RLock()
 	acpSessionID := job.ACPSession
-	jobID := job.ID
 	job.mu.RUnlock()
 
-	peer := m.peer(jobID)
+	peer := m.sessionPeer(job)
 	if peer == nil {
 		return fmt.Errorf("acp peer is not active")
 	}
@@ -142,10 +141,9 @@ func (m *Manager) applyTurnMode(ctx context.Context, job *jobState, target strin
 
 	job.mu.RLock()
 	acpSessionID := job.ACPSession
-	jobID := job.ID
 	job.mu.RUnlock()
 
-	peer := m.peer(jobID)
+	peer := m.sessionPeer(job)
 	if peer == nil {
 		if m.configuredLocal(job.ACPAgent) {
 			job.mu.Lock()

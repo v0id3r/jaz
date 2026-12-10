@@ -3,8 +3,9 @@ package storage
 import (
 	"encoding/json"
 
-	"github.com/wins/jaz/backend/internal/media"
-	"github.com/wins/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/media"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/protocol/prompt"
 )
 
 func TextBlock(text string) Block {
@@ -42,6 +43,8 @@ func UserMessageRecord(message string, contexts []MessageContext, attachments []
 		switch context.Type {
 		case ContextTypeVoice:
 			blocks = append(blocks, Block{Type: BlockTypeVoiceContext, ID: context.ID, RequestID: context.RequestID, Text: context.Text})
+		case ContextTypeReply:
+			blocks = append(blocks, Block{Type: BlockTypeReply, ID: context.ID, Role: context.Role, Text: context.Text})
 		case ContextTypeSelection:
 			blocks = append(blocks, QuoteBlock(context.Text, context.Comment))
 		case ContextTypeBrowserAnnotation:
@@ -151,4 +154,13 @@ func durableBlockKey(block Block) string {
 		return block.Type + ":" + block.Name + ":" + block.ServerPath
 	}
 	return block.Type + ":" + block.Name + ":" + block.URI
+}
+
+func ProviderInputMessages(input prompt.Input) []provider.Message {
+	var messages []provider.Message
+	if input.Policy != "" {
+		messages = append(messages, provider.DeveloperMessage(input.Policy))
+	}
+	messages = append(messages, provider.UserMessage(input.Text))
+	return messages
 }

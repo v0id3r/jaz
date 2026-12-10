@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Job struct {
@@ -110,38 +110,39 @@ type StreamView struct {
 type jobState struct {
 	Job
 
-	projectPath            string
-	protocol               int
-	mu                     sync.RWMutex
-	sendMu                 sync.Mutex
-	turnMu                 sync.Mutex
-	agentSession           sessionevents.AgentSession
-	publishedSession       sessionevents.AgentSession
-	suggestedPrompt        string
-	promptWrapped          bool
-	backgroundTasks        map[string]sessionevents.AgentTask
-	backgroundWork         bool
-	steerMethod            steerMethod
-	turn                   *activeTurn
-	finishing              chan struct{}
-	toolByID               map[string]sessionevents.ACPToolCall
-	pendingToolUpdateByID  map[string]sessionevents.ACPToolCall
-	seenMessagesV2         map[string]bool
-	cancellableToolsV2     map[string]bool
-	stoppedTasksV2         map[string]bool
-	terminalsV2            map[string]*terminalStateV2
-	terminalTool           map[string]string
-	deferredToolIDs        map[string]struct{}
-	savedAssistantLen      int
-	usage                  usageAccumulator
-	turnResultDiscarded    bool
-	systemPromptExtensions promptmodule.Modules
-	assistantText          strings.Builder
-	thoughtText            strings.Builder
-	replyText              strings.Builder
-	replyID                string
-	resultMessages         []resultMessage
-	resultBoundary         int
+	noInteractiveReply    bool
+	projectPath           string
+	protocol              int
+	mu                    sync.RWMutex
+	sendMu                sync.Mutex
+	turnMu                sync.Mutex
+	agentSession          sessionevents.AgentSession
+	publishedSession      sessionevents.AgentSession
+	suggestedPrompt       string
+	promptWrapped         bool
+	backgroundTasks       map[string]sessionevents.AgentTask
+	backgroundWork        bool
+	steerMethod           steerMethod
+	turn                  *activeTurn
+	finishing             chan struct{}
+	toolByID              map[string]sessionevents.ACPToolCall
+	pendingToolUpdateByID map[string]sessionevents.ACPToolCall
+	seenMessagesV2        map[string]bool
+	cancellableToolsV2    map[string]bool
+	stoppedTasksV2        map[string]bool
+	terminalsV2           map[string]*terminalStateV2
+	terminalTool          map[string]string
+	deferredToolIDs       map[string]struct{}
+	savedAssistantLen     int
+	usage                 usageAccumulator
+	turnResultDiscarded   bool
+	turnContextExtensions promptmodule.Modules
+	assistantText         strings.Builder
+	thoughtText           strings.Builder
+	replyText             strings.Builder
+	replyID               string
+	resultMessages        []resultMessage
+	resultBoundary        int
 	// leases counts callers holding the process outside a turn; retired marks
 	// a job whose process is being stopped as idle, which takes no more.
 	leases  int
@@ -164,6 +165,7 @@ type activeTurn struct {
 	promptHandoff         chan struct{}
 	promptCalls           int
 	promptFailure         *sessionFailure
+	interactiveErr        error
 	failureStopReason     string
 	allowSilence          bool
 	grokInterjections     map[string]*grokInterjection
@@ -231,7 +233,10 @@ func jobFromSession(session storage.Session, agentName, acpSessionID, cwd, state
 }
 
 func newIdleJob(session storage.Session, agentName, acpSessionID, cwd string, modes ModeState) *jobState {
-	job := &jobState{Job: jobFromSession(session, agentName, acpSessionID, cwd, StateIdle)}
+	job := &jobState{
+		Job:                jobFromSession(session, agentName, acpSessionID, cwd, StateIdle),
+		noInteractiveReply: session.SourceType == storage.SourceCloudLocalExec,
+	}
 	if session.RuntimeRef != nil {
 		job.projectPath = session.RuntimeRef.ProjectPath
 	}
@@ -416,11 +421,12 @@ func (j *jobState) beginTurnLocked(completion CompletionMode, stored storage.Tur
 		planRequested:   stored.PlanRequested,
 		startedAt:       stored.StartedAt,
 		firstPromptSent: make(chan struct{}),
-		promptCalls:     1,
+		promptCalls:     1 + len(stored.Steers),
 		allowSilence:    stored.AllowSilence,
 		goalRequested:   stored.GoalRequested,
 		retries:         stored.Retries,
-		unsent:          1,
+		unsent:          1 + len(stored.Steers),
+		kept:            len(stored.Steers),
 		prompts:         map[string]struct{}{},
 	}
 	j.ParentVisible = stored.ParentVisible
@@ -617,7 +623,7 @@ func (j *jobState) requestTurnCancel(reason string, expected <-chan struct{}) (b
 	if j.turn == nil {
 		return running, j.finishing
 	}
-	if reason == StopReasonServerShutdown && j.turn.cancelRequested {
+	if (reason == StopReasonServerShutdown || reason == StopReasonParked) && j.turn.cancelRequested {
 		return false, j.turn.done
 	}
 	if running {

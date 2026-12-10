@@ -6,14 +6,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/botdb"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/botdb"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/threaddb"
+	"github.com/gluonfield/jaz/protocol/swarm"
 )
 
+func hasSwarmOptIn(messages []storage.Message) bool {
+	return slices.ContainsFunc(messages, func(message storage.Message) bool {
+		if message.Role != "user" || !message.FromUser || !swarm.ExplicitStart(message.Content) {
+			return false
+		}
+		// Live voice forwards an agent-written prompt alongside the user's transcript.
+		return !slices.ContainsFunc(message.Blocks, func(block storage.Block) bool {
+			return block.Type == storage.BlockTypeVoiceContext
+		})
+	})
+}
+
 func (s *Store) StartSessionTurn(id string, turn storage.Turn, messages ...storage.Message) error {
+	turn.SwarmAuthorized = hasSwarmOptIn(messages)
 	if turn.StartedAt.IsZero() {
 		turn.StartedAt = time.Now().UTC()
 	}
@@ -24,10 +39,17 @@ func (s *Store) StartSessionTurn(id string, turn storage.Turn, messages ...stora
 			return err
 		}
 		defer tx.Rollback()
-		if err := threaddb.New(tx).StartSessionTurn(context.Background(), threaddb.StartSessionTurnParams{
+		rows, err := threaddb.New(tx).StartSessionTurn(context.Background(), threaddb.StartSessionTurnParams{
 			ID: id, Turn: sessionTurnJSON(&turn), StartedAtMs: timeToMs(turn.StartedAt),
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if rows == 0 {
+			if _, err := threaddb.New(tx).GetSession(context.Background(), id); err != nil {
+				return err
+			}
+			return storage.ErrArchivedWorker
 		}
 		if err := appendMessageRecords(tx, id, messages, turn.StartedAt); err != nil {
 			return err
@@ -121,7 +143,7 @@ func (s *Store) AppendTurnReply(id, message string, done []int64) error {
 	}
 	defer tx.Rollback()
 	for _, commitment := range done {
-		if err := closable(ctx, botdb.New(tx), commitment); err != nil {
+		if err := checkCommitmentDelivery(ctx, botdb.New(tx), commitment); err != nil {
 			return err
 		}
 	}
@@ -149,6 +171,7 @@ func (s *Store) UpdateTurn(id string, update storage.TurnUpdate, messages ...sto
 		q := threaddb.New(tx)
 		updated, err := q.SetTurnIntent(ctx, threaddb.SetTurnIntentParams{
 			ID: id, GoalRequested: boolInt(update.GoalRequested), ParentVisible: boolInt(update.ParentVisible), NotifyParent: boolInt(update.NotifyParent),
+			SwarmAuthorized: boolInt(hasSwarmOptIn(messages)),
 		})
 		if err != nil {
 			return err
@@ -156,17 +179,44 @@ func (s *Store) UpdateTurn(id string, update storage.TurnUpdate, messages ...sto
 		if updated == 0 {
 			return fmt.Errorf("%s has %w", id, storage.ErrNoActiveTurn)
 		}
+		if update.QueuedSteer != nil {
+			row, err := q.GetSession(ctx, id)
+			if err != nil {
+				return err
+			}
+			current, err := sessionFromDB(row)
+			if err != nil {
+				return err
+			}
+			_, kept, err := storage.TakeQueuedMessage(current.QueuedMessages, *update.QueuedSteer)
+			if err != nil {
+				return err
+			}
+			queue, err := storage.MarshalQueuedMessages(kept)
+			if err != nil {
+				return err
+			}
+			if err := q.SetQueuedMessages(ctx, threaddb.SetQueuedMessagesParams{ID: id, QueuedMessages: queue}); err != nil {
+				return err
+			}
+		}
 		if update.User {
 			if err := q.SetTurnAnswersUser(ctx, id); err != nil {
 				return err
 			}
 		}
-		if update.Steer != nil {
-			raw, err := json.Marshal(update.Steer)
+		steer := update.Steer
+		path := "$.steers"
+		if update.NativeSteer != nil {
+			steer = update.NativeSteer
+			path = "$.native_steers"
+		}
+		if steer != nil {
+			raw, err := json.Marshal(steer)
 			if err != nil {
 				return err
 			}
-			if err := q.AppendTurnSteer(ctx, threaddb.AppendTurnSteerParams{ID: id, Steer: string(raw)}); err != nil {
+			if err := q.AppendTurnSteer(ctx, threaddb.AppendTurnSteerParams{ID: id, Path: path, Steer: string(raw)}); err != nil {
 				return err
 			}
 		}
@@ -217,6 +267,9 @@ func (s *Store) ClaimQueuedTurn(session storage.Session, prompt storage.QueuedMe
 	current, err := sessionFromDB(row)
 	if err != nil {
 		return err
+	}
+	if current.IsArchivedWorker() {
+		return storage.ErrArchivedWorker
 	}
 	if current.Status == storage.StatusRunning {
 		return storage.ErrThreadRunning
@@ -292,14 +345,24 @@ func (s *Store) finishSessionTurn(id, status, errorMessage string, at time.Time,
 	}
 	defer tx.Rollback()
 	q := threaddb.New(tx)
+	nextAgent, err := stagedSwarmModel(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	updated, err := q.FinishSessionTurn(ctx, threaddb.FinishSessionTurnParams{
 		ID: id, Status: status, Error: nullDBString(errorMessage), FinishedAtMs: timeToMs(at),
 	})
 	if err != nil || updated == 0 {
 		return err
 	}
+	if nextAgent != nil {
+		if _, err := switchSessionAgent(ctx, tx, id, *nextAgent, at); err != nil {
+			return err
+		}
+	}
 	for _, delivery := range deliveries {
-		if delivery.Wake {
+		if delivery.Message.Kind == storage.QueuedMessageKindTaskWake ||
+			delivery.Fallback != nil && delivery.Fallback.Kind == storage.QueuedMessageKindTaskWake {
 			return fmt.Errorf("a finished turn's delivery cannot wake a bot")
 		}
 		dormant := false
@@ -347,16 +410,6 @@ func (s *Store) QueueTurn(delivery storage.TurnDelivery) error {
 			return err
 		}
 		defer tx.Rollback()
-		if delivery.Wake {
-			woken, err := botdb.New(tx).WakeStalled(ctx, botdb.WakeStalledParams{BotID: delivery.SessionID, NowMs: time.Now().UnixMilli()})
-			if err != nil {
-				return err
-			}
-			if len(woken) == 0 {
-				return storage.ErrNothingStalled
-			}
-			delivery.Message.Kind = storage.QueuedMessageKindTaskWake
-		}
 		queued, err := s.queueMessage(ctx, tx, delivery.SessionID, delivery.Message)
 		if err != nil {
 			return err
@@ -378,21 +431,26 @@ func (s *Store) QueueTurn(delivery storage.TurnDelivery) error {
 	return err
 }
 
-// queueMessage queues message in thread unless the thread is archived or
-// gone.
-func (s *Store) queueMessage(ctx context.Context, db threaddb.DBTX, thread string, message storage.QueuedMessage) (bool, error) {
-	if err := queuedTaskAdmission(ctx, botdb.New(db), thread, message); err != nil {
-		if errors.Is(err, storage.ErrTaskStopped) || errors.Is(err, storage.ErrNothingStalled) {
+// queueMessage reserves a watchdog retry and appends its wake in the caller's transaction.
+func (s *Store) queueMessage(ctx context.Context, tx *sql.Tx, thread string, message storage.QueuedMessage) (bool, error) {
+	tasks := botdb.New(tx)
+	if err := taskSenderAdmission(ctx, tasks, message); err != nil {
+		if errors.Is(err, storage.ErrTaskStopped) {
 			return true, nil
 		}
 		return false, err
+	}
+	if message.Kind == storage.QueuedMessageKindTaskWake {
+		if err := reserveTaskWake(ctx, tasks, thread, time.Now().UnixMilli()); err != nil {
+			return false, err
+		}
 	}
 	message.ID = s.NewSessionID()
 	raw, err := storage.MarshalQueuedMessage(&message)
 	if err != nil {
 		return false, err
 	}
-	updated, err := threaddb.New(db).AppendQueuedTurn(ctx, threaddb.AppendQueuedTurnParams{ID: thread, Message: raw})
+	updated, err := threaddb.New(tx).AppendQueuedTurn(ctx, threaddb.AppendQueuedTurnParams{ID: thread, Message: raw})
 	return updated > 0, err
 }
 

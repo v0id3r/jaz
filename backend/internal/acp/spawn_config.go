@@ -3,13 +3,12 @@ package acp
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/promptmodule"
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/visualize"
+	"github.com/gluonfield/jaz/backend/internal/promptmodule"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
 )
 
 // CheckSpawn fails as Spawn would for req before it creates anything, as for a
@@ -38,19 +37,16 @@ func (m *Manager) spawnConfig(req SpawnRequest) (SpawnRequest, AgentConfig, stri
 	}
 	req.ArtifactSurface = strings.TrimSpace(req.ArtifactSurface)
 	req.MCPServerPolicy = strings.TrimSpace(req.MCPServerPolicy)
-	req.SystemPromptExtensions = promptmodule.New(req.SystemPromptExtensions...)
+	req.TurnContextExtensions = promptmodule.New(req.TurnContextExtensions...)
 	if req.MCPServerPolicy == "" {
 		req.MCPServerPolicy = mcpServerPolicyForSourceType(req.SourceType)
 	}
 	if req.MCPServerPolicy == "" && visualize.NormalizeSurface(req.ArtifactSurface) == visualize.SurfaceWidget {
 		req.MCPServerPolicy = MCPServerPolicyWidget
 	}
-	cfg, ok, err := m.configuredAgent(req.ACPAgent)
+	cfg, err := m.sessionAgentConfig(req.ACPAgent, req.CloudCredentialProfileID)
 	if err != nil {
 		return SpawnRequest{}, AgentConfig{}, "", err
-	}
-	if !ok {
-		return SpawnRequest{}, AgentConfig{}, "", fmt.Errorf("acp agent %q is not configured", req.ACPAgent)
 	}
 	if err := validateAgentLaunch(req.ACPAgent, cfg); err != nil {
 		return SpawnRequest{}, AgentConfig{}, "", err
@@ -64,7 +60,7 @@ func (m *Manager) spawnConfig(req SpawnRequest) (SpawnRequest, AgentConfig, stri
 	if modelOverridden {
 		cfg.Model = model
 	}
-	if providerID := strings.TrimSpace(req.ModelProvider); providerID != "" {
+	if providerID := strings.TrimSpace(req.ModelProvider); providerID != "" && req.CloudCredentialProfileID == "" {
 		if !modelOverridden && providerID != strings.TrimSpace(cfg.ModelProvider) && cfg.UsesProvider() {
 			cfg.Model = agentProviderDefaultModel(req.ACPAgent, providerID, m.providers())
 		}
@@ -142,13 +138,6 @@ func (m *Manager) botThread(req SpawnRequest) (SpawnRequest, error) {
 	if bot.SourceType != storage.SourceBot || bot.RuntimeRef == nil {
 		return req, nil
 	}
-	if store, ok := m.store.(interface {
-		LoadBot(string) (storage.BotRecord, error)
-	}); ok {
-		if record, err := store.LoadBot(bot.ID); err == nil {
-			req.Workspaces = slices.Clone(record.Workspaces)
-		}
-	}
 	if req.SourceType == "" {
 		if req.Commitment == 0 {
 			return req, errors.New("a thread you start serves one of your tasks: create one with bot_task_create, then pass its id as task")
@@ -157,9 +146,6 @@ func (m *Manager) botThread(req SpawnRequest) (SpawnRequest, error) {
 	}
 	if req.Directory == "" && req.Home == "" && !req.Worktree {
 		req.Directory = bot.RuntimeRef.Cwd
-		if len(req.Workspaces) > 0 {
-			req.Directory = req.Workspaces[0]
-		}
 	}
 	if nested {
 		return req, nil
@@ -188,6 +174,8 @@ func requestedModelProvider(agent, stored string) string {
 	return stored
 }
 
+var errNoSelectableAgent = errors.New("no selectable acp agent is configured")
+
 func (m *Manager) defaultSpawnAgent() (string, error) {
 	names, err := m.agents.EnabledAgentNames()
 	if err != nil {
@@ -197,7 +185,7 @@ func (m *Manager) defaultSpawnAgent() (string, error) {
 	if len(names) > 0 {
 		return names[0], nil
 	}
-	return "", fmt.Errorf("no selectable acp agent is configured")
+	return "", errNoSelectableAgent
 }
 
 func agentProviderDefaultModel(agent, id string, providers map[string]provider.ModelProviderConfig) string {
@@ -207,8 +195,19 @@ func agentProviderDefaultModel(agent, id string, providers map[string]provider.M
 	return strings.TrimSpace(provider.ResolveModelProvider(id, providers).Meta.DefaultModel)
 }
 
-func (m *Manager) createStoredSession(req SpawnRequest, cfg AgentConfig, effort string) (storage.Session, error) {
-	return m.store.CreateSession(storage.CreateSession{
+func (m *Manager) storedSessionInput(req SpawnRequest, cfg AgentConfig, effort string) storage.CreateSession {
+	workspaceID := strings.TrimSpace(req.WorkspaceID)
+	if workspaceID == "" && req.ParentID != "" {
+		if parent, err := m.store.LoadSession(req.ParentID); err == nil {
+			workspaceID = parent.WorkspaceID
+		}
+	}
+	if workspaceID == "" && req.SourceID != "" {
+		if source, err := m.store.LoadSession(req.SourceID); err == nil {
+			workspaceID = source.WorkspaceID
+		}
+	}
+	return storage.CreateSession{
 		Slug:            req.Slug,
 		Title:           req.Title,
 		TitleLocked:     req.Title != "",
@@ -219,14 +218,16 @@ func (m *Manager) createStoredSession(req SpawnRequest, cfg AgentConfig, effort 
 		ReasoningEffort: effort,
 		SourceType:      req.SourceType,
 		SourceID:        req.SourceID,
+		WorkspaceID:     workspaceID,
 		Commitment:      req.Commitment,
 		RuntimeRef: &storage.RuntimeRef{
-			Type:            storage.RuntimeACP,
-			Agent:           req.ACPAgent,
-			ArtifactSurface: req.ArtifactSurface,
-			MCPServerPolicy: req.MCPServerPolicy,
+			Type:                     storage.RuntimeACP,
+			Agent:                    req.ACPAgent,
+			ArtifactSurface:          req.ArtifactSurface,
+			MCPServerPolicy:          req.MCPServerPolicy,
+			CloudCredentialProfileID: req.CloudCredentialProfileID,
 		},
-	})
+	}
 }
 
 func sessionModelProvider(agent string, cfg AgentConfig) string {

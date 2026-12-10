@@ -18,13 +18,20 @@ import { PREVIEW_PARTITION } from '@shared/preview'
 import { assertUntrustedProfileCaller, prepareProfileFixture } from './profiles'
 import { accessibilityFixture, accessibilityFrame } from './accessibility'
 import { exerciseBrowserPopups } from './popups'
-import { configureAppPermissions } from '@main/permissions'
+import { configureAppPermissions, setTrustedRendererPath } from '@main/permissions'
 import { clipboardFixture, exerciseClipboard } from './clipboard'
 import { configureLocalBackendTransport } from '@main/localBackendTransport'
 import { registerAppSchemes } from '@main/rendererScheme'
 
+process.on('uncaughtException', (error) => {
+  console.error(error)
+  process.exit(1)
+})
+
+const packagedRendererPath = join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'renderer', 'index.html')
 app.setName('Jaz')
 registerAppSchemes()
+setTrustedRendererPath(packagedRendererPath)
 let probingNavigation = false
 let navigationRequests: { url: string; webContentsId: number }[] = []
 // The suite runs on the developer's own desktop: no Dock icon, no focus and no
@@ -52,6 +59,8 @@ app.setPath('userData', join(process.env.JAZ_BROWSER_SMOKE_DIR!, `profile-${proc
 app.commandLine.appendSwitch('host-resolver-rules', 'MAP linkedin.com 127.0.0.1, MAP www.linkedin.com 127.0.0.1')
 const timeout = Number(process.env.JAZ_BROWSER_SMOKE_TIMEOUT_MS || 30000)
 const googlePasskeys = process.env.JAZ_BROWSER_SMOKE_SUITE === 'google-passkeys'
+const marketplace = process.env.JAZ_BROWSER_SMOKE_SUITE === 'marketplace'
+const environmentPublish = process.env.JAZ_BROWSER_SMOKE_SUITE === 'environment-publish'
 const wordDocuments = process.env.JAZ_BROWSER_SMOKE_SUITE === 'word-documents'
 const images = process.env.JAZ_BROWSER_SMOKE_SUITE === 'images'
 const openedURLs: string[] = []
@@ -243,6 +252,7 @@ server.listen(0, '127.0.0.1', async () => {
   configureBrowserSessions(
     join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'chrome.js'),
     join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'passkeyFallback.js'),
+    join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'browserPasswordsFrame.js'),
   )
   ipcMain.handle('smoke:navigation-probe', (_event, enabled?: boolean) => {
     if (enabled !== undefined) {
@@ -354,10 +364,10 @@ body{font:16px system-ui;padding:60px;background:#faf9f6;color:#242424}form{disp
     width: 1050,
     height: 850,
     show: false,
-    focusable: !googlePasskeys && !wordDocuments,
+    focusable: !googlePasskeys && !wordDocuments && !marketplace && !environmentPublish && process.env.JAZ_BROWSER_SMOKE_SUITE !== 'cloud-thread-history',
     webPreferences: {
       ...previewHostPreferences(join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'preload.js')),
-      offscreen: process.env.JAZ_BROWSER_SMOKE_SUITE === 'bot-chat',
+      offscreen: marketplace || environmentPublish || process.env.JAZ_BROWSER_SMOKE_SUITE === 'bot-chat',
       backgroundThrottling: false,
       sandbox: !googlePasskeys,
     },
@@ -401,8 +411,8 @@ body{font:16px system-ui;padding:60px;background:#faf9f6;color:#242424}form{disp
     }
     return { contrast: max - min, inkPixels: Math.min(high, pixels.length / 4 - high), frames, paintedAt: at }
   })
-  if (!googlePasskeys && !wordDocuments && !images) await exerciseClipboard(process.env.ELECTRON_RENDERER_URL)
-  attachPreviewWebviews(window.webContents, join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'index.js'))
+  if (!googlePasskeys && !wordDocuments && !images && !marketplace) await exerciseClipboard(process.env.ELECTRON_RENDERER_URL, packagedRendererPath)
+  attachPreviewWebviews(window.webContents)
   ipcMain.handle('smoke:password-store', async () => {
     const file = join(app.getPath('userData'), 'browser-passwords.enc')
     const encrypted = await readFile(file)
@@ -449,7 +459,7 @@ body{font:16px system-ui;padding:60px;background:#faf9f6;color:#242424}form{disp
   })
   if (!googlePasskeys && !images) {
     await assertUntrustedProfileCaller(process.env.JAZ_BROWSER_SMOKE_DIR!)
-    await exerciseBrowserPopups(join(process.env.JAZ_BROWSER_SMOKE_DIR!, 'index.js'), openedURLs)
+    await exerciseBrowserPopups(openedURLs)
   }
   if (!googlePasskeys) {
     app.on('web-contents-created', (_event, contents) => {
@@ -499,10 +509,10 @@ body{font:16px system-ui;padding:60px;background:#faf9f6;color:#242424}form{disp
     console.log(JSON.stringify(result))
     server.close()
     secureServer.close()
-    process.exit(result.ok ? 0 : 1)
+    app.exit(result.ok ? 0 : 1)
   })
   await window.loadURL(`http://127.0.0.1:${address.port}?timeout=${timeout}&suite=${encodeURIComponent(process.env.JAZ_BROWSER_SMOKE_SUITE || '')}`)
   window.webContents.debugger.attach('1.3')
   await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true })
 })
-setTimeout(() => process.exit(2), timeout + 10000)
+setTimeout(() => app.exit(2), timeout + 10000)

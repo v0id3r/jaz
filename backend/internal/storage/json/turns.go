@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/provider"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func (s *Store) CheckTaskAdmission(string) error {
@@ -143,6 +143,9 @@ func (s *Store) UpdateTurn(id string, update storage.TurnUpdate, messages ...sto
 	if update.Steer != nil {
 		session.Turn.Steers = append(session.Turn.Steers, *update.Steer)
 	}
+	if update.NativeSteer != nil {
+		session.Turn.NativeSteers = append(session.Turn.NativeSteers, *update.NativeSteer)
+	}
 	return s.saveSession(session)
 }
 
@@ -184,7 +187,7 @@ func (s *Store) FinishSessionTurn(id, status, errorMessage string, at time.Time,
 // QueueTurn queues a delivery for its thread's next turn; JSON storage keeps
 // no commitments for it to close.
 func (s *Store) QueueTurn(delivery storage.TurnDelivery) error {
-	if len(delivery.Closes) > 0 || delivery.Wake {
+	if len(delivery.Closes) > 0 || delivery.Message.Kind == storage.QueuedMessageKindTaskWake {
 		return fmt.Errorf("JSON storage does not keep commitments")
 	}
 	if delivery.Fallback != nil {

@@ -6,18 +6,20 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
-	"github.com/wins/jaz/backend/internal/filepathx"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/filepathx"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 const sessionFileReadLimit = 1024 * 1024
+
+var errOutsideSessionRoots = errors.New("path must stay inside the session working directories")
 
 // sessionFileWriteLimit caps a save from a file viewer app.
 const sessionFileWriteLimit = 10 * 1024 * 1024
@@ -30,38 +32,32 @@ type sessionFileResponse struct {
 	Binary       bool   `json:"binary,omitempty"`
 	Truncated    bool   `json:"truncated,omitempty"`
 	Version      string `json:"version"`
+	ReadOnly     bool   `json:"read_only,omitempty"`
+}
+
+type openedSessionFile struct {
+	file         *os.File
+	info         fs.FileInfo
+	relativePath string
+	readOnly     bool
 }
 
 func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request, session storage.Session) {
-	path := strings.TrimSpace(r.URL.Query().Get("path"))
-	if path == "" {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("path is required"))
+	if id, ok := r.Context().Value(sessionFileGrantKey{}).(string); ok && id != session.ID {
+		writeAuthError(w, http.StatusUnauthorized, "unauthorized", fmt.Errorf("invalid session file grant"))
 		return
 	}
-	abs, rel, err := resolveSessionFile(session, path)
+	opened, err := s.openSessionFileRead(session, r.URL.Query().Get("path"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeSessionFileError(w, err)
 		return
 	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err)
-		return
-	}
-	if info.IsDir() {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("path is a directory: %s", abs))
-		return
-	}
-	if rawSessionFileRequested(r) {
-		serveSessionFileContent(w, r, abs, info)
-		return
-	}
-	file, err := os.Open(abs)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+	file, info := opened.file, opened.info
 	defer file.Close()
+	if rawSessionFileRequested(r) {
+		serveSessionFileContent(w, r, filepath.Base(file.Name()), file, info)
+		return
+	}
 	data, err := io.ReadAll(io.LimitReader(file, sessionFileReadLimit+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -73,12 +69,13 @@ func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request, sessi
 	}
 	binary := bytes.Contains(data, []byte{0}) || !utf8.Valid(data)
 	resp := sessionFileResponse{
-		Path:         abs,
-		RelativePath: rel,
+		Path:         file.Name(),
+		RelativePath: opened.relativePath,
 		Size:         info.Size(),
 		Binary:       binary,
 		Truncated:    truncated,
 		Version:      fileETag(info),
+		ReadOnly:     opened.readOnly,
 	}
 	if !binary {
 		resp.Content = string(data)
@@ -91,16 +88,26 @@ func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request, sessi
 // an edit made elsewhere in the meantime is refused instead of overwritten.
 // With If-None-Match: *, it creates the file instead, and its folder with it.
 func (s *Server) handleWriteSessionFile(w http.ResponseWriter, r *http.Request) {
-	session, err := s.Store.LoadSession(r.PathValue("session"))
+	session, err := s.loadLocalSession(r.PathValue("session"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, err)
 		return
 	}
-	abs, _, err := resolveSessionFile(session, r.URL.Query().Get("path"))
+	path, err := filepathx.FromUserInput(r.URL.Query().Get("path"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeSessionFileError(w, err)
 		return
 	}
+	if _, ok := s.sessionAttachmentPath(session, path); ok {
+		writeError(w, http.StatusForbidden, errors.New("thread attachments are read-only"))
+		return
+	}
+	root, rel, err := resolveSessionWorkingFile(session, path)
+	if err != nil {
+		writeSessionFileError(w, err)
+		return
+	}
+	defer root.Close()
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, sessionFileWriteLimit))
 	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]int64{"max_bytes": tooLarge.Limit})
@@ -111,31 +118,37 @@ func (s *Server) handleWriteSessionFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if r.Header.Get("If-None-Match") == "*" {
-		switch err := createFile(abs, data); {
+		switch err := createFile(root, rel, data); {
 		case errors.Is(err, fs.ErrExist):
 			w.WriteHeader(http.StatusPreconditionFailed)
 		case err != nil:
-			writeError(w, http.StatusInternalServerError, err)
+			writeSessionFileError(w, err)
 		default:
 			w.WriteHeader(http.StatusCreated)
 		}
 		return
 	}
-	info, err := os.Stat(abs)
+	file, info, err := openSessionFile(root, rel, os.O_WRONLY)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		writeSessionFileError(w, err)
 		return
 	}
+	defer file.Close()
 	if match := r.Header.Get("If-Match"); match != "" && match != fileETag(info) {
 		w.Header().Set("ETag", fileETag(info))
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
-	if err := os.WriteFile(abs, data, info.Mode().Perm()); err != nil {
+	if err := file.Truncate(0); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if info, err = os.Stat(abs); err != nil {
+	if _, err := file.Write(data); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	info, err = file.Stat()
+	if err := errors.Join(err, file.Close()); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -143,11 +156,11 @@ func (s *Server) handleWriteSessionFile(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func createFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func createFile(root *os.Root, path string, data []byte) error {
+	if err := root.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	file, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
@@ -166,62 +179,102 @@ func rawSessionFileRequested(r *http.Request) bool {
 	return raw == "1" || strings.EqualFold(raw, "true")
 }
 
-func rawSessionFileContentRequest(r *http.Request) bool {
-	return strings.HasPrefix(r.URL.Path, "/v1/sessions/") && strings.HasSuffix(r.URL.Path, "/file") && rawSessionFileRequested(r)
+func (s *Server) openSessionFileRead(session storage.Session, raw string) (openedSessionFile, error) {
+	path, err := filepathx.FromUserInput(raw)
+	if err != nil {
+		return openedSessionFile{}, err
+	}
+	if rel, ok := s.sessionAttachmentPath(session, path); ok {
+		return s.openSessionAttachment(session.ID, rel)
+	}
+	root, rel, err := resolveSessionWorkingFile(session, path)
+	if err != nil {
+		return openedSessionFile{}, err
+	}
+	defer root.Close()
+	file, info, err := openSessionFile(root, rel, os.O_RDONLY)
+	opened := openedSessionFile{file: file, info: info}
+	if root.Name() == filepath.Clean(optionalCwd(session)) {
+		opened.relativePath = filepath.ToSlash(rel)
+	}
+	return opened, err
 }
 
-func serveSessionFileContent(w http.ResponseWriter, r *http.Request, abs string, info os.FileInfo) {
-	file, err := os.Open(abs)
+func resolveSessionWorkingFile(session storage.Session, path string) (*os.Root, string, error) {
+	cwd := optionalCwd(session)
+	absolute := filepath.IsAbs(path)
+	if !filepath.IsAbs(cwd) {
+		if absolute {
+			return nil, "", errOutsideSessionRoots
+		}
+		return nil, "", fmt.Errorf("session has no absolute working directory")
+	}
+	if !absolute {
+		if !filepath.IsLocal(path) || filepath.Clean(path) == "." {
+			return nil, "", fmt.Errorf("path must stay inside the session working directory")
+		}
+		root, err := os.OpenRoot(filepath.Clean(cwd))
+		return root, filepath.Clean(path), err
+	}
+	dirs := []string{cwd}
+	for _, dir := range session.RuntimeRef.AdditionalDirectories {
+		dirs = append(dirs, strings.TrimSpace(dir.Cwd))
+	}
+	for _, dir := range dirs {
+		if rel, ok := relativeFilePath(dir, path); ok {
+			root, err := os.OpenRoot(filepath.Clean(dir))
+			return root, rel, err
+		}
+	}
+	return nil, "", errOutsideSessionRoots
+}
+
+func relativeFilePath(dir, path string) (string, bool) {
+	if !filepath.IsAbs(dir) {
+		return "", false
+	}
+	if rel, err := filepath.Rel(dir, path); err == nil && filepath.IsLocal(rel) && rel != "." {
+		return rel, true
+	}
+	if canonical, err := filepath.EvalSymlinks(dir); err == nil && canonical != filepath.Clean(dir) {
+		rel, err := filepath.Rel(canonical, path)
+		return rel, err == nil && filepath.IsLocal(rel) && rel != "."
+	}
+	return "", false
+}
+
+func openSessionFile(root *os.Root, rel string, flags int) (*os.File, os.FileInfo, error) {
+	info, err := root.Stat(rel)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("path is not a regular file")
+	}
+	// A concurrent replacement with a FIFO must not block the open.
+	file, err := root.OpenFile(rel, flags|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err = file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("path is not a regular file")
+	}
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	return file, info, nil
+}
+
+func writeSessionFileError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errOutsideSessionRoots) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "code": "outside_session_roots"})
 		return
 	}
-	defer file.Close()
-	if ctype := mime.TypeByExtension(strings.ToLower(filepath.Ext(abs))); ctype != "" {
-		w.Header().Set("Content-Type", ctype)
+	if errors.Is(err, fs.ErrNotExist) {
+		writeError(w, http.StatusNotFound, err)
+		return
 	}
-	dispositionType := "inline"
-	if r.URL.Query().Get("download") == "1" {
-		dispositionType = "attachment"
-	}
-	if disposition := mime.FormatMediaType(dispositionType, map[string]string{"filename": filepath.Base(abs)}); disposition != "" {
-		w.Header().Set("Content-Disposition", disposition)
-	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("ETag", fileETag(info))
-	http.ServeContent(w, r, filepath.Base(abs), info.ModTime(), file)
-}
-
-func resolveSessionFile(session storage.Session, raw string) (string, string, error) {
-	path, err := filePathFromRequest(raw)
-	if err != nil {
-		return "", "", err
-	}
-	cwd := optionalCwd(session)
-	var abs string
-	if filepath.IsAbs(path) {
-		abs = filepath.Clean(path)
-	} else {
-		if cwd == "" {
-			return "", "", fmt.Errorf("session has no working directory")
-		}
-		abs = filepath.Join(cwd, path)
-	}
-	return abs, relativeToCwd(cwd, abs), nil
-}
-
-func relativeToCwd(cwd, abs string) string {
-	if cwd == "" {
-		return ""
-	}
-	rel, err := filepath.Rel(cwd, abs)
-	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	return filepath.ToSlash(rel)
-}
-
-func filePathFromRequest(raw string) (string, error) {
-	return filepathx.FromUserInput(raw)
+	writeError(w, http.StatusBadRequest, err)
 }

@@ -16,14 +16,15 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/bots"
-	botapi "github.com/wins/jaz/backend/internal/httpapi/bots"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	botapi "github.com/gluonfield/jaz/backend/internal/httpapi/bots"
+	"github.com/gluonfield/jaz/backend/internal/instructions"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestBotListElectron(t *testing.T) {
@@ -49,12 +50,10 @@ func TestBotListElectron(t *testing.T) {
 	logger := log.New(io.Discard)
 	serverCore := &server.Server{Store: store, ACP: manager, Events: bus}
 	manager.TurnFinished = serverCore.HandleACPTurnFinished
-	service := bots.NewService(store, filepath.Join(root, "bots"), manager, serverCore, serverCore, loops.NewService(store, nil, logger), bus, logger)
-	bot, err := service.Create(t.Context(), bots.CreateBot{Name: "Live Bot"})
+	inst := instructions.NewLocalFSStore(root, instructions.WithBotHomeResolver(bots.HomeResolver(store)))
+	service := bots.NewService(store, filepath.Join(root, "bots"), inst, manager, serverCore, serverCore, loops.NewService(store, nil, logger), bus, logger)
+	bot, err := service.Primary(t.Context())
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.Pin([]string{bot.ID}); err != nil {
 		t.Fatal(err)
 	}
 	worker, err := manager.Spawn(t.Context(), acp.SpawnRequest{Slug: "worker", ParentID: bot.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID})
@@ -63,10 +62,7 @@ func TestBotListElectron(t *testing.T) {
 	}
 	handler := botapi.NewHandler(service, bus)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true}`)
-	})
+	mux.Handle("/", serverCore.Handler())
 	mux.HandleFunc("GET /v1/bots", handler.List)
 	mux.HandleFunc("GET /v1/bots/events", handler.Events)
 	mux.HandleFunc("POST /exercise/{step}", func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +87,7 @@ func TestBotListElectron(t *testing.T) {
 		case "ask":
 			_, err = manager.Send(r.Context(), acp.SendRequest{Session: id, Message: "ask then block", ParentVisible: true, Completion: acp.CompletionInline})
 		case "cancel":
-			_, err = manager.Cancel(r.Context(), id)
+			_, err = manager.Stop(r.Context(), id)
 		case "status":
 			var current bots.Bot
 			current, err = service.Load(bot.ID)

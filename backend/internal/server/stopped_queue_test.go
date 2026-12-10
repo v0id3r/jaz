@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/sessionlock"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionlock"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestQueueDrainRetiresObsoleteWakeAndReachesUnrelatedInternalDelivery(t *testing.T) {
@@ -29,7 +29,7 @@ func TestQueueDrainRetiresObsoleteWakeAndReachesUnrelatedInternalDelivery(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.QueueTurn(storage.TurnDelivery{SessionID: bot.ID, Message: storage.NewInternalQueuedMessage("Obsolete owed wake"), Wake: true}); err != nil {
+			if err := store.QueueTurn(storage.TurnDelivery{SessionID: bot.ID, Message: storage.NewTaskWake("Obsolete owed wake")}); err != nil {
 				t.Fatal(err)
 			}
 			queued, err := store.LoadSession(bot.ID)

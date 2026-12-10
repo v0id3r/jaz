@@ -3,6 +3,10 @@ import type { Attachment, QueuedAction, Session, SessionEvent } from '@/lib/api/
 import type { BrowserAnnotation } from '@/lib/messageContext'
 import type { ProviderSubagentView } from '@/lib/providerSubagents'
 import { MCPAppFrame } from '@/components/apps/MCPAppFrame'
+import { PublishedAppPanel } from '@/components/apps/PublishedAppPanel'
+import { SaveAsAppMenu } from '@/components/apps/SaveAsApp'
+import { ArtifactFrame } from '@/components/artifacts/ArtifactFrame'
+import { EnvironmentEditor } from '@/components/environments/EnvironmentEditor'
 import { ViewPanel } from '@/components/session/ViewPanel'
 import { BrowserPanelSlot } from '@/components/browser/BrowserWorkspace'
 import type { SendMessageHandler, SendMessageOptions } from '@/lib/sendMessage'
@@ -16,7 +20,9 @@ import { SideChatPanel } from '@/components/session/SideChatPanel'
 import { SubagentTranscriptPanel } from '@/components/session/SubagentTranscriptPanel'
 import { TerminalPanel } from '@/components/session/TerminalPanel'
 import { SidePanelControl } from '@/components/session/SidePanelControl'
-import { SidePanelTabMenu, SidePanelTabs } from '@/components/session/SidePanelTabs'
+import { SwarmOverviewPanel } from '@/components/session/SwarmOverviewPanel'
+import { SidePanelTabs } from '@/components/session/SidePanelTabs'
+import type { CanvasTarget } from '@/lib/sidePanelTabs'
 import { useIsMobile } from '@/lib/hooks/useIsMobile'
 import { SidePanelCloseGuard, type useSidePanelState } from '@/components/session/SidePanelState'
 
@@ -29,12 +35,14 @@ function TabBody({ id, active, visible, children }: { id: string; active: boolea
 }
 
 export function SidePanel({
-  session, panel, progress, subagents, spawnedThreads, tasks, working, asking,
+  session, cloudRunId, panel, progress, subagents, spawnedThreads, tasks, working, asking,
   sideChatAvailable, sideChatEvents, subagentEvents, onAddBrowserAnnotation, onUploadAttachment,
-  onSend, onQueuePrompt, onQueueAction, onSendSideChat, overview, overviewLabel, canvas,
+  onSend, onQueuePrompt, onQueueAction, onSendSideChat, overview, overviewLabel, canvas, launcher,
 }: {
   session: Session
-  canvas: ReactNode
+  cloudRunId?: string
+  canvas: (target?: CanvasTarget) => ReactNode
+  launcher: ReactNode
   panel: ReturnType<typeof useSidePanelState>
   progress?: TaskSurface
   subagents: ProviderSubagentView[]
@@ -55,6 +63,7 @@ export function SidePanel({
   overviewLabel?: string
 }) {
   const isMobile = useIsMobile()
+  const isCloudSession = Boolean(cloudRunId)
   return (
     <div className="flex h-full min-h-0 flex-col" data-thread-find-shortcuts="off">
       {/* Desktop: the open panel's own header carries its tabs and the controls
@@ -88,12 +97,13 @@ export function SidePanel({
               onQueuePrompt={onQueuePrompt}
               onQueueAction={onQueueAction}
               onOpenSubagent={panel.openSubagent}
+              onOpenDiff={panel.openDiff}
             />
           )}
         </div>
       ) : null}
       <div hidden={panel.mode !== 'tabs'} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!panel.tabs.length ? <SidePanelTabMenu empty sideChatAvailable={sideChatAvailable} onAdd={panel.addTab} /> : null}
+        {panel.open && panel.mode === 'tabs' && !panel.tabs.length ? launcher : null}
         {panel.tabs.map((tab) => {
           const active = panel.activeTab?.id === tab.id
           const visible = panel.open && panel.mode === 'tabs' && active
@@ -112,21 +122,34 @@ export function SidePanel({
                   onUploadAttachment={onUploadAttachment}
                 />
               ) : tab.kind === 'canvas' ? (
-                <div className="canvas-panel relative h-full">{canvas}</div>
+                <div className="canvas-panel relative h-full">{canvas(tab.target)}</div>
               ) : tab.kind === 'terminal' ? (
                 <TerminalPanel session={session} visible={visible} />
               ) : tab.kind === 'file' ? (
                 <SidePanelCloseGuard value={(guard) => panel.registerCloseGuard(tab.id, guard)}>
-                  <FileReaderPanel sessionId={session.id} fileRef={tab.file} visible={visible} working={working} onOpenFile={panel.openFile} onClose={panel.close} />
+                  <FileReaderPanel sessionId={session.id} cloudRunId={cloudRunId} fileRef={tab.file} visible={visible} working={working} onOpenFile={panel.openFile} onClose={panel.close} />
                 </SidePanelCloseGuard>
               ) : tab.kind === 'diff' ? (
-                <CodeDiffPanel sessionId={session.id} visible={visible} />
+                <CodeDiffPanel sessionId={session.id} visible={visible} isCloud={isCloudSession} repo={tab.repo} onSelectRepo={panel.openDiff} />
               ) : tab.kind === 'subagent' ? (
                 <SubagentTranscriptPanel subagent={tab.subagent} title={tab.title} events={subagentEvents} visible={visible} />
               ) : tab.kind === 'app' ? (
                 <MCPAppFrame app={tab.app} file={tab.file} call={tab.call} active={visible} />
+              ) : tab.kind === 'artifact' ? (
+                <div className="scrollbar-quiet h-full overflow-auto px-4 pb-4">
+                  <div className="flex justify-end py-1">
+                    <SaveAsAppMenu label="Artifact actions" threadId={session.id} source={{ sourceKey: tab.id, bundle: () => ({ title: tab.artifact.title, kind: 'artifact', html: tab.artifact.code }) }} />
+                  </div>
+                  <ArtifactFrame input={tab.artifact} onSendPrompt={(text) => void onSend(text)} onOpenLink={panel.openFile} />
+                </div>
+              ) : tab.kind === 'published-app' ? (
+                <PublishedAppPanel appId={tab.app.id} />
+              ) : tab.kind === 'environment' ? (
+                <EnvironmentEditor environmentId={tab.environmentId} agentWorking={working} />
+              ) : tab.kind === 'swarm' ? (
+                <SwarmOverviewPanel key={session.id} threadId={session.id} visible={visible} />
               ) : tab.kind === 'view' ? (
-                <ViewPanel sessionId={session.id} view={tab.view} visible={visible} working={working} asking={asking} onOpenFile={panel.openFile} onOpenView={panel.openView} />
+                <ViewPanel sessionId={session.id} cloudRunId={cloudRunId} view={tab.view} visible={visible} working={working} asking={asking} onOpenFile={panel.openFile} onOpenView={panel.openView} />
               ) : (
                 <SideChatPanel
                   sessionId={session.id}

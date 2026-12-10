@@ -1,22 +1,63 @@
+import { hasLiveInvalidations } from '@/lib/query/liveInvalidations'
+import { legacySessionPath, submitThreadTurn, threadCapabilities, threadPath, threadReadPath } from '@/lib/api/canonicalThreads'
+import type { CreateThread, InitialMessage, Queue, QueueMutation as ThreadQueueMutation } from '@/lib/api/canonicalThreadTypes'
+import type { CloudThreadGitRepoSpec } from '@/lib/api/cloudThreadRepos'
 import type { UsageWindow } from '@/lib/usageWindow'
 import { ApiError, readAPIResponse } from '@/lib/api/response'
 import { queryOptions } from '@tanstack/react-query'
+import { cloudWorkspaceHeaders } from '@/lib/api/cloudScope'
+import { request } from '@/lib/api/client'
+import { sanitizeAssetOrigin, type ResolvedAsset } from '@/lib/artifacts'
+import { backendTransportUrl } from '@/lib/clientRuntime'
 import type { MessageContextInput } from '@/lib/messageContext'
 import { telemetry } from '@/lib/telemetry'
 import { keys } from '../query/keys'
-import { apiEmbeddedGetUrl, apiFetch, del, get, post, put } from './client'
 import {
-  fileKey,
+  apiBaseUrl,
+  apiEmbeddedGetUrl,
+  apiUrl,
+  apiUsesDeviceKey,
+  apiFetch,
+  apiRequestRevision,
+  apiWorkspaceSignal,
+  cachedApiAuthToken,
+  del,
+  get,
+  isCloudApiSession,
+  patch,
+  post,
+  put,
+  resolveBackendUrl,
+  secureBackendConnection,
+} from './client'
+import { updateThreadUserState } from './threadUserState'
+import { markThreadSeen } from './feed'
+import {
+  cloudRunFileBytes,
+  cloudRunFileDownloadUrl,
+  cloudRunFileUrl,
+  grantCloudRunAsset,
+  normalizeAssetGrant,
+  readCloudRunFile,
+  uploadCloudFile,
+  type AssetGrantWire,
+} from './cloudUploads'
+import {
+  cancelCloudThread,
+  cloudThreadToSession,
+  deleteCloudThread,
+  patchCloudThread,
+  steerCloudThread,
+  type CloudThread,
+} from './cloudThreads'
+import {
   type Attachment,
   type ChatMessage,
   type DailyUsage,
   type HealthResponse,
+  type QueuedMessage,
   type QueuedMessageInput,
-  type RepoChanges,
-  type RepoFileChange,
-  type RepoFilePatch,
   type RepoInfo,
-  type RepoRevision,
   type SessionFileRead,
   type Session,
   type SessionEvent,
@@ -24,8 +65,8 @@ import {
   type SessionOverview,
 } from './types'
 
-export interface CreateSessionInput {
-  title?: string
+export interface CreateSessionInput extends Omit<CreateThread,
+  'initial_message' | 'idempotency_key' | 'client_message_id' | 'git_repos'> {
   runtime?: 'acp'
   agent?: string
   directory?: string
@@ -34,16 +75,85 @@ export interface CreateSessionInput {
   // Per-session overrides of the Settings > Agents defaults; model_provider
   // applies to ACP agents with provider-backed models.
   model_provider?: string
-  model?: string
-  reasoning_effort?: string
+  backend?: 'cloud'
+  execution_mode?: 'cloud' | 'local_acp'
+  device_grant_id?: string
+  device_cwd?: string
+  personal_sources_enabled?: boolean
+  cloud_credential_profile_id?: string
+  cloud_workspace_id?: string
   config_options?: Record<string, string>
+  visibility?: 'private' | 'space'
+  git_repos?: CloudThreadGitRepoSpec[]
+  git_repo?: string
+  git_base_branch?: string
+  git_branch?: string
 }
 
-export async function createSession(input: CreateSessionInput = {}): Promise<Session> {
-  const { config_options, ...request } = input
-  const session = await post<Session>('/v1/sessions', request)
-  for (const [id, value] of Object.entries(config_options ?? {})) {
-    await setSessionAgentConfig(session.id, id, value)
+type OpeningThreadInput = { message?: InitialMessage; requestId: string }
+
+export function usesCloudThread(input: CreateSessionInput): boolean {
+  return isCloudApiSession() || input.backend === 'cloud' || Boolean(input.model_profile_id) || input.execution_mode === 'local_acp'
+}
+
+export function createsWithOpeningTurn(input: CreateSessionInput): boolean {
+  if (!isCloudApiSession() && input.backend === 'cloud' && input.executor_target) return false
+  const deferredLocalConfig = input.execution_mode !== 'local_acp' && Object.keys(input.config_options ?? {}).length > 0
+  return !deferredLocalConfig && Boolean(threadCapabilities(usesCloudThread(input)).create_with_initial_message)
+}
+
+function threadSession(thread: Session | CloudThread): Session {
+  return 'slug' in thread ? thread : cloudThreadToSession(thread)
+}
+
+export async function createSession(input: CreateSessionInput = {}, opening?: OpeningThreadInput): Promise<Session> {
+  const directCloud = isCloudApiSession()
+  if (directCloud && (input.cloud_credential_profile_id || input.execution_mode === 'local_acp')) {
+    throw new Error('Native runs must be started from the paired Desktop')
+  }
+  const { config_options, cloud_workspace_id, ...payload } = input
+  const canonical = directCloud || opening !== undefined || input.execution_mode === 'local_acp'
+    || (input.backend === 'cloud' && Boolean(input.executor_target))
+  const path = canonical ? threadPath() : '/v1/sessions'
+  const outgoing = directCloud ? {
+    title: input.title,
+    space_id: input.space_id,
+    agent: input.agent,
+    model_profile_id: input.model_profile_id,
+    model: input.model,
+    reasoning_effort: input.reasoning_effort,
+    source_type: input.source_type,
+    source_id: input.source_id,
+    device_grant_id: input.device_grant_id,
+    device_cwd: input.device_cwd,
+    personal_sources_enabled: input.personal_sources_enabled,
+    environment_id: input.environment_id,
+    git_repos: input.git_repos,
+    git_repo: input.git_repo,
+    git_base_branch: input.git_base_branch,
+    git_branch: input.git_branch,
+  } : payload
+  const init = {
+    method: 'POST',
+    headers: { ...cloudWorkspaceHeaders(cloud_workspace_id), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...outgoing,
+      ...(input.execution_mode === 'local_acp' ? { config_options } : {}),
+      executor_target: input.executor_target ?? input.machine_id,
+      ...(opening ? {
+        initial_message: opening.message,
+        idempotency_key: opening.requestId,
+        client_message_id: opening.requestId,
+      } : {}),
+    }),
+  }
+  const session = canonical
+    ? threadSession(await request<Session | CloudThread>(path, init))
+    : await request<Session>(path, init)
+  if (session.backend !== 'cloud') {
+    for (const [id, value] of Object.entries(config_options ?? {})) {
+      await setSessionAgentConfig(session.id, id, value)
+    }
   }
   telemetry.threadCreated({
     worktree: Boolean(input.worktree),
@@ -55,8 +165,10 @@ export async function createSession(input: CreateSessionInput = {}): Promise<Ses
   return session
 }
 
-export function getSession(id: string, signal?: AbortSignal): Promise<Session> {
-  return get<Session>(`/v1/sessions/${id}`, { signal })
+export async function getSession(id: string, signal?: AbortSignal): Promise<Session> {
+  const path = threadReadPath(id, '', 'pagination')
+  if (path === legacySessionPath(id)) return get<Session>(path, { signal })
+  return threadSession(await get<Session | CloudThread>(path, { signal }))
 }
 
 export function setSessionAgentConfig(sessionId: string, id: string, value: string): Promise<void> {
@@ -113,21 +225,118 @@ export async function createSessionFile(sessionId: string, path: string, content
   if (!response.ok) throw new ApiError(response.status, `could not create ${path}`)
 }
 
-// sessionFileBytes reads a file with the connection's own credentials. A
-// reader that fetches uses it; sessionFileRawUrl is for an element that loads
-// its own address and so needs the short-lived ticket in it.
-export async function sessionFileBytes(sessionId: string, path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+export function sessionCloudRunId(session?: Pick<Session, 'id' | 'backend' | 'run_id'>): string | undefined {
+  if (!session) return undefined
+  if (session.backend === 'cloud' || isCloudApiSession()) {
+    return session.run_id || session.id
+  }
+  return undefined
+}
+
+export function effectiveCloudRunId(sessionId: string, cloudRunId?: string): string | undefined {
+  if (cloudRunId) return cloudRunId
+  return isCloudApiSession() ? sessionId : undefined
+}
+
+export async function sessionFileBytes(
+  sessionId: string,
+  path: string,
+  signal?: AbortSignal,
+  cloudRunId?: string,
+): Promise<ArrayBuffer> {
+  const runId = effectiveCloudRunId(sessionId, cloudRunId)
+  if (runId) {
+    return cloudRunFileBytes(runId, path, signal)
+  }
+  return (await localSessionFileResponse(sessionId, path, signal)).arrayBuffer()
+}
+
+async function localSessionFileResponse(sessionId: string, path: string, signal?: AbortSignal): Promise<Response> {
   const response = await apiFetch(sessionFilePath(sessionId, path), { signal })
   if (!response.ok) await readAPIResponse(response)
-  return response.arrayBuffer()
+  return response
 }
 
-export function sessionFileRawUrl(sessionId: string, path: string): string {
-  return apiEmbeddedGetUrl(sessionFilePath(sessionId, path))
+export async function localSessionPDFBlob(sessionId: string, path: string, signal?: AbortSignal): Promise<Blob> {
+  const blob = await (await localSessionFileResponse(sessionId, path, signal)).blob()
+  return blob.slice(0, blob.size, 'application/pdf')
 }
 
-export function sessionFileDownloadUrl(sessionId: string, path: string): string {
-  return apiEmbeddedGetUrl(sessionFilePath(sessionId, path) + '&download=1')
+export function sessionFileRawUrl(sessionId: string, path: string, cloudRunId?: string): string {
+  const runId = effectiveCloudRunId(sessionId, cloudRunId)
+  if (runId) {
+    return cloudRunFileUrl(runId, path)
+  }
+  if (!secureBackendConnection(apiBaseUrl())) throw new Error('Remote connections require HTTPS')
+  return backendTransportUrl(apiUrl(sessionFilePath(sessionId, path)))
+}
+
+// Browsers cannot attach a device key's proof, so file URLs carry a grant.
+function grantsFileUrls(): boolean {
+  return Boolean(cachedApiAuthToken()) || apiUsesDeviceKey()
+}
+
+async function grantSessionFileUrl(sessionId: string, path: string, signal?: AbortSignal) {
+  const url = sessionFileRawUrl(sessionId, path)
+  const params = new URLSearchParams({ path })
+  const endpoint = `/v1/sessions/${encodeURIComponent(sessionId)}/file/grant?${params}`
+  const lifetime = apiWorkspaceSignal(signal)
+  const { token } = await post<{ token: string }>(endpoint, undefined, lifetime)
+  lifetime.throwIfAborted()
+  if (!token) throw new Error('Backend returned an invalid file grant')
+  return url + '&grant=' + encodeURIComponent(token)
+}
+
+export function sessionFileGrantQuery(sessionId: string, path: string, cloudRunId?: string) {
+  return queryOptions({
+    queryKey: ['session-file-grant', apiRequestRevision(), sessionId, path],
+    queryFn: ({ signal }) => grantSessionFileUrl(sessionId, path, signal),
+    enabled: Boolean(path && !effectiveCloudRunId(sessionId, cloudRunId) && grantsFileUrls()),
+    staleTime: 4 * 60_000,
+    retry: false,
+  })
+}
+
+export async function sessionFileDownloadUrl(sessionId: string, path: string, cloudRunId?: string): Promise<string> {
+  const runId = effectiveCloudRunId(sessionId, cloudRunId)
+  if (runId) {
+    return cloudRunFileDownloadUrl(runId, path)
+  }
+  const url = grantsFileUrls() ? await grantSessionFileUrl(sessionId, path) : sessionFileRawUrl(sessionId, path)
+  return url + '&download=1'
+}
+
+export function activePluginAssetOrigin(cloudRunId?: string): string {
+  if (cloudRunId) {
+    const configured = import.meta.env?.VITE_JAZ_CLOUD_ASSET_ORIGIN?.trim()
+    return sanitizeAssetOrigin(configured || 'https://storage.googleapis.com')
+  }
+  return sanitizeAssetOrigin(backendTransportUrl(`${apiBaseUrl()}/`))
+}
+
+export async function grantSessionAsset(
+  sessionId: string,
+  relpath: string,
+  signal?: AbortSignal,
+  cloudRunId?: string,
+): Promise<ResolvedAsset> {
+  const runId = effectiveCloudRunId(sessionId, cloudRunId)
+  if (runId) {
+    return grantCloudRunAsset(runId, relpath, signal)
+  }
+  const wire = await post<AssetGrantWire>(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/assets/grant`,
+    { path: relpath },
+    signal,
+  )
+  const rawUrl = wire.url?.trim() ?? ''
+  const resolved = rawUrl.startsWith('/')
+    ? resolveBackendUrl(rawUrl, apiBaseUrl(), 'grantSessionAsset')
+    : rawUrl
+  if (!resolved || !secureBackendConnection(resolved)) {
+    throw new Error('Asset grant URL must use HTTPS or loopback')
+  }
+  return normalizeAssetGrant(wire, backendTransportUrl(resolved))
 }
 
 export function sessionAttachmentUrl(sessionId: string, attachmentId: string): string {
@@ -146,6 +355,29 @@ export async function uploadSessionAttachment(sessionId: string, file: File, sig
     signal,
   })
   return readAPIResponse<Attachment>(res)
+}
+
+export function uploadSessionFile(
+  sessionId: string,
+  file: File,
+  opts: { cloudRunId?: string; signal?: AbortSignal } = {},
+): Promise<Attachment> {
+  return opts.cloudRunId
+    ? uploadCloudFile(opts.cloudRunId, file, { signal: opts.signal })
+    : uploadSessionAttachment(sessionId, file, opts.signal)
+}
+
+export async function markSessionSeen(
+  sessionId: string,
+  opts: { isCloud: boolean; unread?: boolean; lastReadSeq?: number; readOnly?: boolean },
+): Promise<boolean> {
+  if (opts.isCloud) {
+    if (opts.readOnly || !opts.unread) return false
+    await updateThreadUserState(sessionId, { last_read_seq: opts.lastReadSeq || 1, unread: false }).catch(() => {})
+    return true
+  }
+  await markThreadSeen(sessionId)
+  return true
 }
 
 // Configured ACP agents the new-thread page can offer as a runtime. Resilient
@@ -193,58 +425,24 @@ function usageTimezone(): string {
   }
 }
 
-export interface Project {
-  name: string
-  path: string
-  git: boolean
-}
-
 export interface FilesystemDir {
   name: string
   path: string
   git: boolean
 }
 
-export const projectsQuery = queryOptions({
-  queryKey: keys.projects,
-  queryFn: async () => {
-    const data = await get<{ projects: Project[] | null }>('/v1/projects')
-    return data.projects ?? []
-  },
-})
-
-export function addProject(path: string): Promise<Project> {
-  return post<Project>('/v1/projects', { path })
-}
-
 export function createFilesystemDir(parent: string, name: string): Promise<{ path: string }> {
   return post<{ path: string }>('/v1/filesystem/dirs', { parent, name })
 }
 
-export function deleteProject(path: string): Promise<Project[]> {
-  return del<{ projects: Project[] | null }>(`/v1/projects?path=${encodeURIComponent(path)}`).then(
-    (data) => data.projects ?? [],
-  )
-}
-
-export function reorderProjects(paths: string[]): Promise<Project[]> {
-  return put<{ projects: Project[] | null }>('/v1/projects/order', { paths }).then((data) => data.projects ?? [])
-}
-
-export function listFilesystemDirs(
-  path: string,
-): Promise<{ path: string; parent: string; git: boolean; revision?: RepoRevision; dirs: FilesystemDir[] }> {
+export function listFilesystemDirs(path: string): Promise<{ path: string; parent: string; dirs: FilesystemDir[] }> {
   return get<{
     path: string
     parent?: string
-    git?: boolean
-    revision?: RepoRevision
     dirs: FilesystemDir[] | null
   }>(`/v1/filesystem/dirs?path=${encodeURIComponent(path)}`).then((data) => ({
     path: data.path,
     parent: data.parent ?? '',
-    git: data.git ?? false,
-    revision: data.revision,
     dirs: data.dirs ?? [],
   }))
 }
@@ -284,53 +482,28 @@ export const workspaceFilesQuery = (path: string) =>
     staleTime: 30_000,
   })
 
-// Polled while mounted — the branch and upstream change as agents work.
-export const sessionRepoQuery = (id: string) =>
-  queryOptions({
-    queryKey: keys.sessionRepo(id),
-    queryFn: () => get<RepoInfo>(`/v1/sessions/${id}/repo`),
-    staleTime: 15_000,
-    refetchInterval: 30_000,
-  })
+export { sessionRepoQuery } from '@/lib/api/threadRepo'
 
-// What the session changed: per-file +/− line counts vs the session's diff
-// base. Deliberately not polled — computing it walks the whole tree, so it
-// refreshes via invalidation at turn boundaries and after repo actions, and
-// runs only while a surface showing it is mounted.
-export const sessionRepoChangesQuery = (id: string) =>
-  queryOptions({
-    queryKey: keys.sessionRepoChanges(id),
-    queryFn: () => get<RepoChanges>(`/v1/sessions/${id}/repo/changes`),
-    staleTime: 30_000,
-  })
-
-// One file's unified diff, fetched only when the user opens that file in the
-// Code Diff panel. The request carries the summary row's identity — status,
-// rename source, resolved base — so the patch matches the row even if the
-// tree moves between fetches. Cached per fileKey; the sessionRepo prefix
-// invalidation marks it stale alongside the summary.
-export const sessionRepoFileDiffQuery = (id: string, file: RepoFileChange, base?: string) =>
-  queryOptions({
-    queryKey: keys.sessionRepoDiff(id, fileKey(file), base ?? '', file.old_path ?? ''),
-    queryFn: () => {
-      const params = new URLSearchParams({ path: file.path })
-      if (file.old_path) params.set('old_path', file.old_path)
-      if (file.status === 'untracked') params.set('untracked', '1')
-      if (base) params.set('base', base)
-      return get<RepoFilePatch>(`/v1/sessions/${id}/repo/diff?${params}`)
-    },
-    staleTime: 30_000,
-  })
-
-export const sessionFileQuery = (id: string, path: string) =>
-  queryOptions({
-    queryKey: keys.sessionFile(id, path),
-    queryFn: () => readSessionFile(id, path),
+export const sessionFileQuery = (id: string, path: string, cloudRunId?: string) => {
+  const runId = effectiveCloudRunId(id, cloudRunId)
+  return queryOptions({
+    queryKey: runId ? [...keys.sessionFile(id, path), 'cloud', runId] : keys.sessionFile(id, path),
+    queryFn: ({ signal }) => readSessionFile(id, path, signal, runId),
     staleTime: 15_000,
   })
+}
 
-export function readSessionFile(id: string, path: string): Promise<SessionFileRead> {
-  return get<SessionFileRead>(`/v1/sessions/${id}/file?path=${encodeURIComponent(path)}`)
+export function readSessionFile(
+  id: string,
+  path: string,
+  signal?: AbortSignal,
+  cloudRunId?: string,
+): Promise<SessionFileRead> {
+  const runId = effectiveCloudRunId(id, cloudRunId)
+  if (runId) {
+    return readCloudRunFile(runId, path, signal)
+  }
+  return get<SessionFileRead>(`/v1/sessions/${id}/file?path=${encodeURIComponent(path)}`, { signal })
 }
 
 // Publishes the session's current branch to its remote (git push -u) and
@@ -365,11 +538,21 @@ export function restoreSessionWorktree(id: string): Promise<RepoInfo> {
   return post<RepoInfo>(`/v1/sessions/${id}/repo/restore-worktree`)
 }
 
-export function setSessionArchived(id: string, archived: boolean): Promise<Session> {
+export async function setSessionArchived(id: string, archived: boolean): Promise<Session> {
+  if (isCloudApiSession()) {
+    await updateThreadUserState(id, { archived })
+    const session = await getSession(id)
+    return { ...session, archived }
+  }
   return post<Session>(`/v1/sessions/${id}/${archived ? 'archive' : 'unarchive'}`)
 }
 
-export function setSessionPinned(id: string, pinned: boolean): Promise<Session> {
+export async function setSessionPinned(id: string, pinned: boolean): Promise<Session> {
+  if (isCloudApiSession()) {
+    await updateThreadUserState(id, { pinned })
+    const session = await getSession(id)
+    return { ...session, pinned }
+  }
   return post<Session>(`/v1/sessions/${id}/${pinned ? 'pin' : 'unpin'}`)
 }
 
@@ -377,12 +560,26 @@ export function dismissSessionError(id: string): Promise<Session> {
   return post<Session>(`/v1/sessions/${id}/dismiss-error`)
 }
 
-export function setSessionTitle(id: string, title: string): Promise<Session> {
+export async function setSessionTitle(id: string, title: string, isCloud = false): Promise<Session> {
+  if (isCloud || isCloudApiSession()) {
+    return cloudThreadToSession(await patchCloudThread(id, { title }))
+  }
   return post<Session>(`/v1/sessions/${id}/rename`, { title })
 }
 
+export function moveSessionToSpace(id: string, spaceId: string): Promise<unknown> {
+  return patch(threadPath(id), { space_id: spaceId })
+}
+
+export async function deleteSession(id: string): Promise<{ deleted: boolean; id: string }> {
+  return deleteCloudThread(id)
+}
+
 // Stops the in-flight turn server-side (turns survive closed streams).
-export function cancelSession(id: string): Promise<{ ok: boolean }> {
+export function cancelSession(id: string, isCloud = false): Promise<{ ok: boolean }> {
+  if (isCloud || isCloudApiSession()) {
+    return cancelCloudThread(id)
+  }
   return post<{ ok: boolean }>(`/v1/sessions/${id}/cancel`)
 }
 
@@ -402,15 +599,45 @@ export function compactSession(id: string): Promise<{ ok: boolean; acp_state?: s
   return post<{ ok: boolean; acp_state?: string }>(`/v1/sessions/${id}/compact`)
 }
 
-export type QueueMutation =
-  | { op: 'append'; message: QueuedMessageInput }
-  | { op: 'delete'; id: string }
-  | { op: 'edit'; id: string; message: { text: string } }
-  | { op: 'reorder'; ids: string[] }
-  | { op: 'steer'; id: string }
+export type QueueMutation = { op: 'append'; message: QueuedMessageInput } | ThreadQueueMutation
 
-export function mutateSessionQueue(id: string, mutation: QueueMutation): Promise<Session> {
-  return post<Session>(`/v1/sessions/${id}/queue`, mutation)
+function queuedMessages(result: Queue): QueuedMessage[] {
+  return result.queue.map((turn) => ({ ...turn.message, text: turn.message.text ?? '', id: turn.id }))
+}
+
+export const sessionQueueQuery = (id: string, localOnly = false) =>
+  queryOptions({
+    queryKey: keys.sessionQueue(id),
+    queryFn: async ({ signal }) => {
+      const result = await get<Queue | undefined>(threadPath(id, '/queue') + (localOnly ? '?local_only=1' : ''), { signal })
+      return result ? queuedMessages(result) : null
+    },
+  })
+
+type QueueMutationResult =
+  | { kind: 'canonical'; queue?: QueuedMessage[] }
+  | { kind: 'legacy'; session: Session }
+
+export async function mutateSessionQueue(id: string, mutation: QueueMutation, isCloud = isCloudApiSession()): Promise<QueueMutationResult> {
+  const cloud = isCloud || isCloudApiSession()
+  if (threadCapabilities(cloud).queue_mutations) {
+    if (mutation.op !== 'append') {
+      const result = await post<Queue | undefined>(threadPath(id, '/queue'), mutation)
+      return { kind: 'canonical', queue: result && queuedMessages(result) }
+    }
+    if (!mutation.message.action) {
+      await submitThreadTurn(id, mutation.message)
+      return { kind: 'canonical' }
+    }
+  }
+  if (cloud) {
+    if (mutation.op === 'append') {
+      await steerCloudThread(id, mutation.message.text, 'queue')
+      return { kind: 'legacy', session: await getSession(id) }
+    }
+    throw new Error('This server does not support editing the queue')
+  }
+  return { kind: 'legacy', session: await post<Session>(legacySessionPath(id, '/queue'), mutation) }
 }
 
 export function answerSessionInteractiveResponse(
@@ -427,15 +654,26 @@ export function answerSessionInteractiveResponse(
   return post<{ ok: boolean }>(`/v1/sessions/${id}/interactive-response`, input)
 }
 
+export async function listRegularSessions(signal?: AbortSignal): Promise<Session[]> {
+  const data = await get<{ threads?: (Session | CloudThread)[] | null } | (Session | CloudThread)[]>(threadPath(), { signal })
+  const threads = Array.isArray(data) ? data : data.threads ?? []
+  return threads.filter((thread) => !thread.source_type?.trim()).map(threadSession)
+}
+
 export const sidebarSessionsQuery = queryOptions({
   queryKey: keys.sidebarSessions,
-  queryFn: async () => {
-    const { sessions } = await get<{ sessions: Session[] | null }>('/v1/sessions?include_children=true')
+  queryFn: async ({ signal }) => {
+    if (isCloudApiSession() || threadCapabilities().pagination) {
+      return (await listRegularSessions(signal)).filter((session) => !session.archived)
+    }
+    const { sessions } = await get<{ sessions: Session[] | null }>('/v1/sessions?include_children=true', { signal })
     return sessions ?? []
   },
   // Tighten the poll while a thread is running so status dots stay live.
-  refetchInterval: (query) =>
-    query.state.data?.some((session) => session.status === 'running') ? 3_000 : 15_000,
+  refetchInterval: (query) => {
+    if (hasLiveInvalidations('local')) return false
+    return query.state.data?.some((session) => session.status === 'running') ? 3_000 : 15_000
+  },
 })
 
 // Stored events carry only the acp session id and slug; session-constant
@@ -444,6 +682,8 @@ export const sidebarSessionsQuery = queryOptions({
 type SessionMessagesResponse = Omit<SessionMessages, 'messages' | 'events'> & {
   messages: ChatMessage[] | null
   events: SessionEvent[] | null
+  queue?: Queue['queue'] | null
+  server_head?: number
 }
 
 function hydrateEventLabels(data: SessionMessagesResponse): SessionEvent[] {
@@ -465,14 +705,44 @@ function hydrateEventLabels(data: SessionMessagesResponse): SessionEvent[] {
 }
 
 function normalizedSessionMessages(data: SessionMessagesResponse): SessionMessages {
+  const { queue, server_head, ...history } = data
   return {
-    ...data,
-    messages: data.messages ?? [],
-    events: hydrateEventLabels(data),
+    ...history,
+    server_head_seq: history.server_head_seq ?? server_head,
+    messages: history.messages ?? [],
+    events: hydrateEventLabels(history),
+    cloud_queue: queue === undefined ? undefined : queuedMessages({ queue: queue ?? [] }),
   }
 }
 
+type CloudHistoryMirror = { pages: [SessionMessagesResponse, ...SessionMessagesResponse[]]; checkpoint: boolean }
+type CloudHistoryStart = SessionMessages | { pages: [SessionMessages, ...SessionMessages[]]; checkpoint: boolean }
+
+export async function getLatestThreadHistory(id: string, preferMirror: boolean, signal: AbortSignal): Promise<CloudHistoryStart> {
+  const path = threadPath(id, '/messages') + `?limit=200${preferMirror ? '&prefer_mirror=1' : ''}`
+  const data = await get<SessionMessagesResponse | CloudHistoryMirror>(path, { signal })
+  if (!('pages' in data)) return normalizedSessionMessages(data)
+  const [base, ...deltas] = data.pages
+  return { pages: [normalizedSessionMessages(base), ...deltas.map(normalizedSessionMessages)], checkpoint: data.checkpoint }
+}
+
+export async function getCloudHistoryDelta(id: string, after: number, history: SessionMessages, signal: AbortSignal): Promise<SessionMessages | undefined> {
+  const params = new URLSearchParams({
+    limit: '200', after_seq: String(after), history_revision: String(history.history_revision),
+  })
+  const headers = new Headers()
+  if (history.history_view) params.set('history_view', history.history_view)
+  else if (history.metadata_etag) headers.set('If-None-Match', history.metadata_etag)
+  else headers.set('If-None-Match', history.history_etag ?? '"jaz-history"')
+  const response = await apiFetch(threadPath(id, '/messages') + `?${params}`, { headers, signal })
+  if (response.status === 304) return undefined
+  const historyPage = normalizedSessionMessages(await readAPIResponse<SessionMessagesResponse>(response))
+  if (!historyPage.history_view) historyPage.history_etag = response.headers.get('ETag') ?? undefined
+  return historyPage
+}
+
 type SessionMessagesPageRequest = {
+  beforeSeq?: number
   beforeMessageSeq?: number
   beforeEventSeq?: number
   historyRevision?: number
@@ -485,14 +755,20 @@ export async function getSessionMessagesPage(
   signal?: AbortSignal,
 ): Promise<SessionMessages> {
   const params = new URLSearchParams()
-  if (page.beforeMessageSeq) params.set('before_message_seq', String(page.beforeMessageSeq))
-  if (page.beforeEventSeq) params.set('before_event_seq', String(page.beforeEventSeq))
+  const paged = threadCapabilities().pagination
+  if (paged) {
+    params.set('limit', '200')
+    if (page.beforeSeq) params.set('before_seq', String(page.beforeSeq))
+  } else {
+    if (page.beforeMessageSeq) params.set('before_message_seq', String(page.beforeMessageSeq))
+    if (page.beforeEventSeq) params.set('before_event_seq', String(page.beforeEventSeq))
+  }
   if (page.historyRevision) params.set('history_revision', String(page.historyRevision))
-  if (page.turns) params.set('turns', String(page.turns))
+  if (!paged && page.turns) params.set('turns', String(page.turns))
+  const path = threadReadPath(id, '/messages', 'pagination')
   const query = params.size ? `?${params.toString()}` : ''
-  return normalizedSessionMessages(
-    await get<SessionMessagesResponse>(`/v1/sessions/${id}/messages${query}`, { signal }),
-  )
+  const data = await get<SessionMessagesResponse>(path + query, { signal })
+  return normalizedSessionMessages(data)
 }
 
 export const sessionMessagesQuery = (id: string) =>

@@ -1,17 +1,18 @@
 import { useQuery } from '@tanstack/react-query'
 import { FileText, LoaderCircle, X } from 'lucide-react'
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import type { AppSource } from '@/components/apps/SaveAsApp'
 import { HighlightedCodeLine, useSyntaxHighlightedLines } from '@/components/session/HighlightedCode'
 import { DocumentEditor, DocumentHeader, isEditableDocument } from '@/components/document/DocumentEditor'
 import { FileReaderLinkProvider, RenderedMarkdown } from '@/components/session/MessageMarkdown'
 import { ApiError } from '@/lib/api/client'
-import { healthQuery, sessionFileBytes, sessionFileQuery, sessionFileRawUrl } from '@/lib/api/sessions'
+import { effectiveCloudRunId, grantSessionAsset, healthQuery, sessionFileBytes, sessionFileQuery } from '@/lib/api/sessions'
+import { useSessionFileRawUrl } from '@/lib/hooks/useSessionFileRawUrl'
 import { useFileLocation } from '@/lib/hooks/useFileLocation'
-import { usePinnedUrl } from '@/lib/hooks/usePinnedUrl'
 import { useRefetchAfterWork } from '@/lib/hooks/useRefetchAfterWork'
 import type { HealthResponse } from '@/lib/api/types'
 import { markdownDocumentTitle } from '@/lib/markdownDocuments'
-import { FileActions } from '@/components/session/FileActions'
+import { FileActions, FileFolderFallback } from '@/components/session/FileActions'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { isMarkdownPath, isSpreadsheetPath, isWordPath, resolveFileLink, type FileLocation, type FileReference } from '@shared/fileReader'
@@ -22,6 +23,7 @@ const WordFileView = lazy(() => import('@/components/session/WordFileView'))
 
 export const FileReaderPanel = memo(function FileReaderPanel({
   sessionId,
+  cloudRunId,
   fileRef,
   visible,
   working = false,
@@ -29,6 +31,7 @@ export const FileReaderPanel = memo(function FileReaderPanel({
   onClose,
 }: {
   sessionId: string
+  cloudRunId?: string
   fileRef: FileReference | null
   visible: boolean
   working?: boolean
@@ -36,20 +39,46 @@ export const FileReaderPanel = memo(function FileReaderPanel({
   onClose: () => void
 }) {
   const filePath = fileRef?.path ?? ''
+  const runId = effectiveCloudRunId(sessionId, cloudRunId)
+  const folderFallback = (error: unknown) => <FileFolderFallback sessionId={sessionId} path={filePath} cloudRunId={runId} error={error} />
   const pdf = isPDFPath(filePath)
-  const PagedFileView = pdf ? PDFFileView : isWordPath(filePath) ? WordFileView : null
-  const loadBytes = useCallback((signal: AbortSignal) => sessionFileBytes(sessionId, filePath, signal), [sessionId, filePath])
+  const word = isWordPath(filePath)
+  const loadBytes = useCallback((signal: AbortSignal) => sessionFileBytes(sessionId, filePath, signal, runId), [sessionId, filePath, runId])
+  const resolvePdfUrl = useCallback(async (signal: AbortSignal) => {
+    const trimmed = filePath.trim()
+    if (!trimmed) return null
+    if (!runId && (trimmed.startsWith('/') || trimmed.includes('\\') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed))) {
+      return null
+    }
+    try {
+      const asset = await grantSessionAsset(sessionId, trimmed, signal, runId)
+      return asset.url || null
+    } catch {
+      return null
+    }
+  }, [sessionId, filePath, runId])
   const spreadsheet = isSpreadsheetPath(filePath)
-  const scrollsInternally = Boolean(PagedFileView || spreadsheet)
+  const scrollsInternally = Boolean(pdf || word || spreadsheet)
   const markdown = isMarkdownPath(filePath)
-  const image = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)(?:[?#].*)?$/i.test(filePath)
+  const image = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i.test(filePath)
   // A document or a spreadsheet follows the agent while it writes, and once more when it stops.
   const follows = (markdown || spreadsheet) && working
-  const file = useQuery({ ...sessionFileQuery(sessionId, filePath), enabled: visible && Boolean(filePath) && !PagedFileView && !image, refetchInterval: follows ? 2000 : false })
+  const file = useQuery({ ...sessionFileQuery(sessionId, filePath, runId), enabled: visible && Boolean(filePath) && !pdf && !word && !image, refetchInterval: follows ? 2000 : false })
   useRefetchAfterWork(follows, file.refetch)
-  const health = useQuery({ ...healthQuery, enabled: visible && Boolean(filePath) })
+  const health = useQuery({ ...healthQuery, enabled: visible && Boolean(filePath) && !runId })
   const [draft, setDraft] = useState(filePath)
   const [inputError, setInputError] = useState('')
+  const content = file.data?.binary ? undefined : file.data?.content
+  const app: AppSource | undefined = file.data && content !== undefined && (markdown || /\.(html?|svg)$/i.test(filePath)) ? {
+    sourceKey: file.data.path,
+    bundle: () => ({
+      title: markdown ? markdownDocumentTitle(content, filePath) : (filePath.split(/[\\/]/).at(-1) ?? 'App'),
+      kind: markdown ? 'document' : 'artifact',
+      entry: markdown ? 'index.md' : filePath.toLowerCase().endsWith('.svg') ? 'index.svg' : 'index.html',
+      markdown: markdown ? content : undefined,
+      html: markdown ? undefined : content,
+    }),
+  } : undefined
 
   useEffect(() => {
     setDraft(filePath)
@@ -67,13 +96,13 @@ export const FileReaderPanel = memo(function FileReaderPanel({
   }
 
   if (markdown && file.data && isEditableDocument(file.data)) {
-    return <DocumentEditor key={`${sessionId}:${filePath}`} sessionId={sessionId} path={filePath} file={file.data} location={fileRef?.location} active={visible} onOpenFile={onOpenFile} onClose={onClose} />
+    return <DocumentEditor key={`${sessionId}:${filePath}`} sessionId={sessionId} cloudRunId={runId} path={filePath} file={file.data} location={fileRef?.location} active={visible} onOpenFile={onOpenFile} onClose={onClose} />
   }
   return (
     <div className="flex h-full min-h-0 flex-col">
       {markdown ? (
         <DocumentHeader title={markdownDocumentTitle(file.data?.content ?? '', filePath)} onClose={onClose}>
-          <FileActions sessionId={sessionId} path={filePath} />
+          <FileActions sessionId={sessionId} cloudRunId={runId} path={filePath} app={app} />
         </DocumentHeader>
       ) : <form
         onSubmit={(event) => {
@@ -90,7 +119,7 @@ export const FileReaderPanel = memo(function FileReaderPanel({
           spellCheck={false}
           className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-ink outline-none placeholder:text-ink-3"
         />
-        {filePath ? <FileActions sessionId={sessionId} path={filePath} /> : null}
+        {filePath ? <FileActions sessionId={sessionId} cloudRunId={runId} path={filePath} app={app} /> : null}
         <IconButton size="sm" aria-label="Close file" onClick={onClose}><X size={16} /></IconButton>
       </form>}
       {inputError ? (
@@ -104,14 +133,18 @@ export const FileReaderPanel = memo(function FileReaderPanel({
             No file selected.
           </div>
         ) : image ? (
-          <ImageFileView key={`${sessionId}:${filePath}`} url={sessionFileRawUrl(sessionId, filePath)} name={filePath.split(/[\\/]/).at(-1) ?? 'Image'} />
-        ) : PagedFileView ? (
-          <Suspense fallback={<p className="p-3 text-[12px] text-ink-3">Loading {pdf ? 'PDF' : 'Word document'}…</p>}>
-            <PagedFileView key={`${sessionId}:${filePath}`} load={loadBytes} location={fileRef?.location} visible={visible} />
+          <SessionImageFileView key={`${sessionId}:${runId ?? ''}:${filePath}`} sessionId={sessionId} path={filePath} cloudRunId={runId} />
+        ) : pdf ? (
+          <Suspense fallback={<p className="p-3 text-[12px] text-ink-3">Loading PDF…</p>}>
+            <PDFFileView key={`${sessionId}:${runId ?? ''}:${filePath}`} load={loadBytes} resolveUrl={resolvePdfUrl} location={fileRef?.location} visible={visible} errorAction={folderFallback} />
           </Suspense>
-        ) : spreadsheet && !file.isPending ? (
+        ) : word ? (
+          <Suspense fallback={<p className="p-3 text-[12px] text-ink-3">Loading Word document…</p>}>
+            <WordFileView key={`${sessionId}:${runId ?? ''}:${filePath}`} load={loadBytes} location={fileRef?.location} visible={visible} errorAction={folderFallback} />
+          </Suspense>
+        ) : spreadsheet && file.isSuccess ? (
           <Suspense fallback={<p className="p-3 text-[12px] text-ink-3">Loading spreadsheet…</p>}>
-            <SpreadsheetFileView key={`${filePath}:${fileRef?.location?.sheet ?? ''}:${fileRef?.location?.range ?? ''}`} sessionId={sessionId} path={filePath} version={file.data?.version} visible={visible} initialSheet={fileRef?.location?.sheet} initialSelection={fileRef?.location?.range} />
+            <SpreadsheetFileView key={`${filePath}:${runId ?? ''}:${fileRef?.location?.sheet ?? ''}:${fileRef?.location?.range ?? ''}`} sessionId={sessionId} cloudRunId={runId} path={filePath} version={file.data?.version} visible={visible} initialSheet={fileRef?.location?.sheet} initialSelection={fileRef?.location?.range} />
           </Suspense>
         ) : file.isPending ? (
           <div className="flex items-center gap-2 px-3 py-4 text-[12px] text-ink-3">
@@ -119,25 +152,27 @@ export const FileReaderPanel = memo(function FileReaderPanel({
             Loading file…
           </div>
         ) : file.isError ? (
-          health.isPending ? (
+          !runId && health.isPending ? (
             <div className="flex items-center gap-2 px-3 py-4 text-[12px] text-ink-3">
               <LoaderCircle size={13} className="animate-spin" aria-hidden />
               Checking backend…
             </div>
-          ) : unsupportedFileReader(file.error, health.data) ? (
+          ) : !runId && unsupportedFileReader(file.error, health.data) ? (
             <p className="px-3 py-4 text-[12px] text-danger">
               This backend does not expose server-side file reading. Restart or update the Jaz server, then try again.
             </p>
           ) : (
-            <p className="px-3 py-4 text-[12px] text-danger">
-              {markdown ? 'Couldn’t open this document. Try opening it again.' : <>Couldn&apos;t open the file: {(file.error as Error).message}</>}
-            </p>
+            <div className="flex items-center gap-2 px-3 py-4 text-[12px]">
+              <p className="text-danger">{markdown ? 'Couldn’t open this document. Try opening it again.' : <>Couldn&apos;t open the file: {file.error.message}</>}</p>
+              {folderFallback(file.error)}
+            </div>
           )
         ) : file.data.binary ? (
           <p className="px-3 py-4 text-[12px] text-ink-3">Binary file — no text preview.</p>
         ) : (
           <FilePreview
             sessionId={sessionId}
+            cloudRunId={runId}
             path={file.data.path}
             content={file.data.content ?? ''}
             location={fileRef?.location}
@@ -152,6 +187,7 @@ export const FileReaderPanel = memo(function FileReaderPanel({
 
 function FilePreview({
   sessionId,
+  cloudRunId,
   path,
   content,
   location,
@@ -159,6 +195,7 @@ function FilePreview({
   active,
 }: {
   sessionId: string
+  cloudRunId?: string
   path: string
   content: string
   location?: FileLocation
@@ -169,7 +206,7 @@ function FilePreview({
   useFileLocation(root, location, content, active)
   if (isMarkdownPath(path)) {
     return (
-      <FileReaderLinkProvider sessionId={sessionId} documentPath={path} onOpen={onOpenFile}>
+      <FileReaderLinkProvider sessionId={sessionId} cloudRunId={cloudRunId} documentPath={path} onOpen={onOpenFile}>
         <div ref={setRoot}><RenderedMarkdown text={content} className="file-prose" artifactPreview={!active} /></div>
       </FileReaderLinkProvider>
     )
@@ -214,20 +251,27 @@ function FileTextView({
   )
 }
 
-function ImageFileView({ url, name }: { url: string; name: string }) {
-  const [src, retry] = usePinnedUrl(url)
+function SessionImageFileView({ sessionId, path, cloudRunId }: { sessionId: string; path: string; cloudRunId?: string }) {
+  const { url, error, refetch, renewExpired } = useSessionFileRawUrl(sessionId, path, cloudRunId)
+  const name = path.split(/[\\/]/).at(-1) ?? 'Image'
   const [failedSource, setFailedSource] = useState('')
-  return failedSource === src ? <div className="flex items-center gap-2 px-3 py-4 text-[12px]">
+  return error || failedSource === url ? <div className="flex items-center gap-2 px-3 py-4 text-[12px]">
     <p className="text-danger">Couldn’t open this image.</p>
-    <Button size="sm" onClick={() => setFailedSource('')}>Retry</Button>
+    <FileFolderFallback sessionId={sessionId} path={path} cloudRunId={cloudRunId} error={error} />
+    <Button size="sm" onClick={() => {
+      setFailedSource('')
+      void refetch?.()
+    }}>Retry</Button>
   </div> : (
     <div className="flex h-full items-center justify-center p-4">
-      <img src={src} alt={name} referrerPolicy="no-referrer" onError={() => retry() || setFailedSource(src)}
+      <img src={url} alt={name} referrerPolicy="no-referrer" onError={() => {
+        if (!renewExpired()) setFailedSource(url ?? '')
+      }}
         className="max-h-full max-w-full object-contain outline outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10" />
     </div>
   )
 }
 
 function isPDFPath(path: string): boolean {
-  return path.toLowerCase().replace(/[?#].*$/, '').endsWith('.pdf')
+  return /\.pdf$/i.test(path)
 }

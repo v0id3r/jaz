@@ -5,13 +5,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type TranscriptStore interface {
 	LoadSession(string) (storage.Session, error)
 	storage.SessionEventAppender
+	storage.VoiceDiagnosticStore
 }
 
 type Transcript struct {
@@ -43,8 +44,6 @@ func (s *Transcript) Append(sessionID string, messages []sessionevents.VoiceMess
 		}
 		events = append(events, sessionevents.Event{
 			SessionID: sessionID, Type: sessionevents.TypeVoiceMessage, Voice: &message,
-			ProjectionKey: "voice:" + sessionID + ":" + message.CallID + ":" + message.ID,
-			ProjectionOp:  sessionevents.ProjectionReplace,
 		})
 	}
 	return s.append(sessionID, events)

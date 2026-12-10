@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/browsercontrol"
-	"github.com/wins/jaz/backend/internal/deviceauth"
-	browserapi "github.com/wins/jaz/backend/internal/httpapi/browser"
-	"github.com/wins/jaz/backend/internal/onboardingstate"
-	serverapi "github.com/wins/jaz/backend/internal/server"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/browsercontrol"
+	"github.com/gluonfield/jaz/backend/internal/deviceauth"
+	browserapi "github.com/gluonfield/jaz/backend/internal/httpapi/browser"
+	"github.com/gluonfield/jaz/backend/internal/onboardingstate"
+	serverapi "github.com/gluonfield/jaz/backend/internal/server"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func mountBrowserStartupFixture(t *testing.T, mux *http.ServeMux, store *sqlitestore.Store, backend *browsercontrol.ConfiguredBackend) {

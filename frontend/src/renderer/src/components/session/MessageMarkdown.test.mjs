@@ -175,7 +175,7 @@ test('connect links on their own line render live connect cards in assistant and
   expect(renderToStaticMarkup(createElement(RenderedMarkdown, { text: 'jaz://plugin/slack/connect' }))).toContain('<p>jaz://plugin/slack/connect</p>')
 })
 
-test.each(['user', 'assistant'])('saved %s messages show their timestamp beside copy and omit unknown dates', async (role) => {
+test.each(['user', 'assistant'])('saved %s messages show their timestamp beside Copy and omit unknown dates', async (role) => {
   const { Bubble } = await import('./Bubble')
   const created = '2026-09-10T08:26:13Z'
   for (const created_at of [created, undefined, 'invalid', '0001-01-01T00:00:00Z']) {
@@ -185,10 +185,10 @@ test.each(['user', 'assistant'])('saved %s messages show their timestamp beside 
       }),
     ))
 
-    expect(html).toContain('Copy message as Markdown')
+    expect(html).toContain('aria-label="Copy"')
     if (created_at === created) {
       expect(html).toContain(`dateTime="${created}"`)
-      expect(html.indexOf('Copy message as Markdown')).toBeLessThan(html.indexOf('<time'))
+      expect(html.indexOf('aria-label="Copy"')).toBeLessThan(html.indexOf('<time'))
     } else {
       expect(html).not.toContain('<time')
     }
@@ -200,10 +200,10 @@ test.each([
   ['<C:/My Charts/chart.png>', 'C:/My Charts/chart.png'],
   ['C:%5CCharts%5Cchart.png', 'C:\\Charts\\chart.png'],
   ['</tmp/a #1 & 100%.png>', '/tmp/a #1 & 100%.png'],
-  ['file:///tmp/a%20b.png', 'file:///tmp/a%20b.png'],
+  ['file:///tmp/a%20b.png', '/tmp/a b.png'],
   ['plots/chart.svg', 'plots/chart.svg'],
   ['../chart.webp', '../chart.webp'],
-])('Markdown image %s loads from the authenticated backend', async (source, path) => {
+])('Markdown image %s addresses the session file without an ambient ticket', async (source, path) => {
   const { setResourceTicket } = await import('@/lib/api/client')
   setResourceTicket('https://jaz.example', { token: 'test-image-ticket', expires_at: '2030-01-01T00:00:00Z' })
   const { FileReaderLinkProvider, RenderedMarkdown, UserMessageMarkdown, MessageMarkdown } = await import('./MessageMarkdown')
@@ -221,7 +221,7 @@ test.each([
     expect(url.searchParams.get('path')).toBe(path)
     expect(url.searchParams.get('raw')).toBe('1')
     expect(url.searchParams.get('key')).toBeNull()
-    expect(url.searchParams.get('ticket')).toBe('test-image-ticket')
+    expect(url.searchParams.get('ticket')).toBeNull()
     expect(html).toContain('Expand image: Chart')
     expect(html).toContain('referrerPolicy="no-referrer"')
     expect(html).toContain('crossorigin="anonymous"')
@@ -232,8 +232,10 @@ test('Markdown file images resolve from the document directory', async () => {
   const { FileReaderLinkProvider, RenderedMarkdown } = await import('./MessageMarkdown')
   for (const documentPath of ['/work/docs/readme.md', 'C:\\work\\docs\\readme.md']) {
     const html = renderToStaticMarkup(
-      createElement(FileReaderLinkProvider, { sessionId: 'session-2', documentPath, onOpen: () => {} },
-        createElement(RenderedMarkdown, { text: '![Chart][plot]\n\n[plot]: ../assets/chart.svg' }),
+      createElement(QueryClientProvider, { client: new QueryClient() },
+        createElement(FileReaderLinkProvider, { sessionId: 'session-2', documentPath, onOpen: () => {} },
+          createElement(RenderedMarkdown, { text: '![Chart][plot]\n\n[plot]: ../assets/chart.svg' }),
+        ),
       ),
     )
     const url = new URL(html.match(/<img[^>]+src="([^"]+)"/)[1].replaceAll('&amp;', '&'))
@@ -244,12 +246,11 @@ test('Markdown file images resolve from the document directory', async () => {
 test('remote and embedded images stay independent of backend credentials', async () => {
   const { markdownImageSource } = await import('@/lib/markdownImages')
   for (const source of ['https://images.example/chart.png?version=2', 'data:image/png;base64,aGVsbG8=']) {
-    expect(markdownImageSource(source, 'image-1', 'session-1')).toBe(source)
+    expect(markdownImageSource(source)).toEqual({ url: source })
   }
   for (const source of ['', '#', 'javascript:alert(1)', 'data:text/html;base64,aGVsbG8=', 'ftp://example.com/chart.png', '%6Aavascript:alert(1)']) {
-    expect(markdownImageSource(source, 'image-1', 'session-1')).toBe('')
+    expect(markdownImageSource(source)).toBeNull()
   }
-  expect(markdownImageSource('/tmp/chart.png', 'image-1')).toBe('')
 })
 
 test('protocol-relative images remain web URLs in the packaged desktop app', async () => {
@@ -265,15 +266,16 @@ test('protocol-relative images remain web URLs in the packaged desktop app', asy
 
 test('the Markdown pipeline rejects unsupported image schemes and unsafe links', async () => {
   const { FileReaderLinkProvider, RenderedMarkdown } = await import('./MessageMarkdown')
-  for (const source of ['javascript:alert%281%29', 'data:text/html;base64,aGVsbG8=', 'ftp://example.com/chart.png']) {
+  for (const source of ['javascript:alert%281%29', 'data:text/html;base64,aGVsbG8=', 'ftp://example.com/chart.png', 'file://host.example/share/chart.png']) {
     const html = renderToStaticMarkup(
       createElement(FileReaderLinkProvider, { sessionId: 'session-1', onOpen: () => {} },
-        createElement(RenderedMarkdown, { text: '![Blocked](' + source + ') [unsafe](javascript:alert%281%29)' }),
+        createElement(RenderedMarkdown, { text: '![Blocked](' + source + ') [unsafe](javascript:alert%281%29) [/work/report.pdf](file://host.example/share/report.pdf)' }),
       ),
     )
     expect(html).toContain('Blocked — image unavailable')
     expect(html).not.toContain('<img')
     expect(html).not.toContain('href=')
+    expect(html).not.toContain('role="link"')
   }
 })
 
@@ -303,15 +305,17 @@ test('chat and document Markdown retain file locations and reject unsafe schemes
     const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
       createElement(FileReaderLinkProvider, { sessionId: 'locations', documentPath: '/work/notes.md', onOpen: () => {} },
         createElement(component, {
-          text: '[BOQ, row 21](<tender/Commercial/BOQ.xlsx#Line level cost -DG!A21>) and [Code](<sample.ts:62>) and [Quote](<notes.md#text=some%20words>) and [Unsafe](javascript:alert%281%29).',
+          text: '[BOQ, row 21](<tender/Commercial/BOQ.xlsx#Line level cost -DG!A21>) and [Code](<sample.ts:62>) and [Quote](<notes.md#text=some%20words>) and [PDF](file:///work/Brief%20two.pdf#page=4) and [Unsafe](javascript:alert%281%29).',
         }),
       ),
     ))
-    expect(html.match(/role="link"/g)).toHaveLength(3)
+    expect(html.match(/role="link"/g)).toHaveLength(4)
     expect(html).toContain('BOQ, row 21</span>')
     expect(html).toContain('Code</span>')
     expect(html).toContain('Quote</span>')
+    expect(html).toContain('PDF</span>')
     expect(html).not.toContain('href="javascript:')
+    expect(html).not.toContain('href="file:')
   }
 })
 
@@ -325,7 +329,7 @@ test('standalone Markdown paths and links render document cards with formatted c
     content: '# Manufacturing report\n\nA **short** answer.\n\n## Routes\n\n- Press\n- Laser\n\n| Route | Cost |\n| --- | --- |\n| Press | £1 |\n\n![Drawing](drawing.svg)',
   })
   for (const component of [MessageMarkdown, UserMessageMarkdown]) {
-    for (const text of [path, '[Report](</work/docs/My report.md>)', '[Report](<docs/My report.md>)', 'docs/My report.md', 'docs/My%20report.md']) {
+    for (const text of [path, '[Report](</work/docs/My report.md>)', '[Report](<docs/My report.md>)', '[Report](file:///work/docs/My%20report.md)', 'docs/My report.md', 'docs/My%20report.md']) {
       const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
         createElement(FileReaderLinkProvider, { sessionId: 'documents', documentPath: '/work/', onOpen: () => {} },
           createElement(component, { text }),
@@ -396,4 +400,21 @@ test('Markdown cards leave prose, code, mentions and document-body links unchang
   expect(body).toContain('role="link"')
   expect(body).not.toContain('markdown-document-card')
   client.clear()
+})
+
+test('a finished reply is drawn at once and its table columns hold as rows arrive', async () => {
+  const { MessageMarkdown } = await import('./MessageMarkdown')
+  const render = (text) => renderToStaticMarkup(createElement(QueryClientProvider, { client: new QueryClient() },
+    createElement(MessageMarkdown, { text }),
+  ))
+  const table = '**Compare** the `two`:\n\n| Process | Best for |\n| --- | --- |\n| Stamping | Flat parts made in high volume |'
+  const html = render(table)
+  const columns = (markup) => markup.match(/<colgroup>.*<\/colgroup>/)[0]
+
+  expect(html).not.toContain('data-reveal')
+  expect(html).toContain('<p><strong>Compare</strong> the <code>two</code>:</p>')
+  expect(html).toContain('<table class="reply-table"')
+  expect(columns(html)).toBe('<colgroup><col style="width:38.46%"/><col style="width:61.54%"/></colgroup>')
+  expect(columns(render(table + '\n| Laser | Prototypes and short runs |'))).toBe(columns(html))
+  expect(render('| Half |\n| --- |\n| a row with no clos')).toContain('a row with no clos')
 })

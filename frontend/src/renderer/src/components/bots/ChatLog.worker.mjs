@@ -43,6 +43,26 @@ const html = ['', 'Read these'].map((text) => {
     createElement(ChatLog, { entries, bots: [], named: false, working: [], ...history }),
   ))
 })
+// A message's lines, and how many say it is still sending, as its delivery changes.
+const delivery = Object.fromEntries(['', 'Read these'].map((text) => [text, [undefined, 'sending', 'failed'].map((state) => {
+  const { entries } = botChat([{
+    seq: 1,
+    role: 'user',
+    from_user: true,
+    content: text,
+    created_at: '2026-10-06T09:00:00Z',
+    blocks: text ? [{ type: 'text', text }] : attachments,
+    delivery: state && { id: 'a', state },
+  }], [], self, [])
+  const count = { lines: 0, sending: 0 }
+  new globalThis.HTMLRewriter()
+    .on('div[aria-busy] > div > *', { element: () => void count.lines++ })
+    .on('[role="status"]', { element: () => void count.sending++ })
+    .transform(renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(ChatLog, { entries, bots: [], named: false, working: [], ...history }),
+    )))
+  return count
+})]))
 const bots = [
   { id: 'b', name: 'Business Opportunist', avatar: { shape: 'circle', color: 'purple' } },
   { id: 'c', name: 'Planner', avatar: { shape: 'blob', color: 'blue' } },
@@ -86,5 +106,77 @@ await router.load()
 const mentions = renderToStaticMarkup(createElement(QueryClientProvider, { client },
   createElement(RouterProvider, { router }),
 ))
+// A bot's message and the person's reply to it, as the thread lets replies
+// start, lets them only be followed, or knows nothing of them.
+const { ReplyActions } = await import('@/components/session/Reply')
+const savedReply = {
+  seq: 4,
+  role: 'user',
+  from_user: true,
+  content: 'Shorter please',
+  created_at: '2026-10-06T09:02:00Z',
+  blocks: [{ type: 'reply', id: 'ebot-1:7', role: 'assistant', text: 'Excerpt from the earlier message' }, { type: 'text', text: 'Shorter please' }],
+}
+const roomMessage = {
+  seq: 7,
+  session_id: 'bot-1',
+  type: 'room_message',
+  at: '2026-10-06T09:01:00Z',
+  room_message: { speaker: 'bot', bot_id: 'bot-1', name: 'Bot', text: 'Here is the draft' },
+}
+const answered = botChat([savedReply], [roomMessage], self, []).entries
+const replies = [{ start: () => {}, jump: () => {} }, { jump: () => {} }, null].map((actions) => {
+  const seen = { anchors: [], menuButtons: 0, quote: '', quoteLeads: false }
+  new globalThis.HTMLRewriter()
+    .on('[data-reply-anchor]', { element: (element) => void seen.anchors.push(element.getAttribute('data-reply-anchor')) })
+    .on('button[aria-label="Message actions"]', { element: () => void seen.menuButtons++ })
+    // The quote is the one button named by its text.
+    .on('button:not([aria-label])', {
+      element: (element) => void (seen.quoteLeads = !element.hasAttribute('disabled')),
+      text: (chunk) => void (seen.quote += chunk.text),
+    })
+    .transform(renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(ReplyActions, { value: actions },
+        createElement(ChatLog, { entries: answered, bots: [], named: false, working: [], ...history }),
+      ),
+    )))
+  return seen
+})
+// The same two messages with reactions, where the thread takes them and where it does not.
+const { ReactionActions } = await import('@/components/session/Reactions')
+const userReactions = [{ emoji: '👍', count: 1, reacted_by_me: true }]
+const assistantReactions = [{ emoji: '❤️', count: 1, reacted_by_me: true }, { emoji: '🚀', count: 3, reacted_by_me: false }]
+const reacted = botChat(
+  [{ ...savedReply, reactions: userReactions }],
+  [{ ...roomMessage, reactions: assistantReactions }],
+  self,
+  [],
+).entries
+const reactions = [() => {}, null].map((react) => {
+  const pills = []
+  new globalThis.HTMLRewriter()
+    .on('button[aria-pressed]', { element: (element) => void pills.push(`${element.getAttribute('aria-label')} ${element.getAttribute('aria-pressed')} ${element.hasAttribute('disabled') ? 'shown' : 'toggles'}`) })
+    .transform(renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(ReactionActions, { value: react },
+        createElement(ChatLog, { entries: reacted, bots: [], named: false, working: [], ...history }),
+      ),
+    )))
+  return pills
+})
+
+const { Transcript } = await import('@/components/session/Transcript')
+const regular = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Transcript, {
+  ...history,
+  messages: [
+    { ...savedReply, reactions: userReactions },
+    { seq: 6, role: 'assistant', content: 'Saved assistant message', blocks: [], created_at: '2026-10-06T09:03:00Z', reactions: assistantReactions },
+  ],
+  events: [{ seq: 7, session_id: 'regular-1', type: 'acp', at: '2026-10-06T09:04:00Z', content: 'Live assistant message', reactions: assistantReactions }],
+})))
+const regularActions = []
+new globalThis.HTMLRewriter()
+  .on('button', { element: (element) => void regularActions.push([element.getAttribute('aria-label'), element.getAttribute('aria-haspopup'), element.getAttribute('aria-pressed')]) })
+  .transform(regular)
+
 client.clear()
-globalThis.postMessage({ attachments: html, mentions })
+globalThis.postMessage({ attachments: html, mentions, delivery, replies, reactions, regular, regularActions })

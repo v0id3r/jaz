@@ -53,10 +53,7 @@ export function BotSilhouette({ avatar, size }: { avatar: Avatar; size: number }
   )
 }
 
-// A face shows its bot's mood. A live one moves (breathes, blinks, turns its
-// head or follows the cursor, and acts out the mood), unless motion is
-// reduced; any other face holds still. Faces large enough to read it carry a
-// light from the top left and shade below it.
+// A live face blinks, follows the cursor and animates mood changes when motion is enabled.
 export function BotAvatar({
   avatar,
   size,
@@ -136,8 +133,6 @@ export function BotAvatar({
         <g fill="currentColor" className="text-ink-3">
           <circle data-face="dot" r="4.5" opacity="0" />
           <circle data-face="dot" r="3" opacity="0" />
-          <text data-face="z" fontSize="16" opacity="0">z</text>
-          <text data-face="z" fontSize="13" opacity="0">z</text>
         </g>
       ) : null}
     </svg>
@@ -188,13 +183,20 @@ export function BotIcon({ avatars, size, mood, completion, live = false, badge, 
   )
 }
 
-// The bot's identity centered in the titlebar.
-export function BotPill({ avatars, name }: { avatars: Avatar[]; name: string }) {
+// The bot's identity centered in the titlebar; it opens and closes the bot's details.
+export function BotPill({ avatars, name, open, onToggle }: { avatars: Avatar[]; name: string; open: boolean; onToggle: () => void }) {
   return (
-    <span className="mx-auto flex min-w-0 items-center gap-1.5 rounded-full bg-surface py-0.5 pr-3 pl-1 text-[13px] font-medium text-ink">
+    <button
+      type="button"
+      aria-label={`${name} details`}
+      aria-expanded={open}
+      title={`${open ? 'Hide' : 'Open'} details`}
+      onClick={onToggle}
+      className="mx-auto flex min-w-0 cursor-pointer items-center gap-1.5 rounded-full bg-surface py-0.5 pr-3 pl-1 text-[13px] font-medium text-ink transition-[background-color,scale] duration-150 hover:bg-surface-2 active:scale-[0.96] pointer-coarse:py-[5px]"
+    >
       <BotIcon avatars={avatars} size={22} />
       <span className="truncate">{name}</span>
-    </span>
+    </button>
   )
 }
 

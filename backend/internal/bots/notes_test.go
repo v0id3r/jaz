@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func TestABotIsShownTheTasksThatChangedSinceItsAgentLastSawThem(t *testing.T) {
@@ -34,9 +34,9 @@ func TestABotIsShownTheTasksThatChangedSinceItsAgentLastSawThem(t *testing.T) {
 	// A turn that succeeds keeps what its agent was shown.
 	turn := func() string {
 		t.Helper()
-		note, recorded := TurnNote(store)(thread)
+		note, recorded := TurnNote(store, service.instructions)(thread)
 		thread.PromptDigest = recorded
-		return note
+		return note.Text()
 	}
 	quotesLine := fmt.Sprintf("#%d [pending] for the user: Compare the quotes · next: send the comparison · nothing moves on it", quotes.ID)
 	everything := func(note string) bool {
@@ -62,9 +62,9 @@ func TestABotIsShownTheTasksThatChangedSinceItsAgentLastSawThem(t *testing.T) {
 	if err := store.UpdateCommitment(quotes); err != nil {
 		t.Fatal(err)
 	}
-	note, started := TurnNote(store)(thread)
+	note, started := TurnNote(store, service.instructions)(thread)
 	thread.Turn = &storage.Turn{PromptDigest: started}
-	if steer := SteerNote(store)(thread); !strings.Contains(note, "send the cheaper one") || steer != "" {
+	if steer := SteerNote(store)(thread); !strings.Contains(note.Text(), "send the cheaper one") || steer != "" {
 		t.Fatalf("the turn opened with %q and its steer with %q, want the moved task once", note, steer)
 	}
 	thread.Turn, thread.PromptDigest = nil, started

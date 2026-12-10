@@ -3,8 +3,6 @@ package loops
 import (
 	"context"
 	"time"
-
-	"github.com/wins/jaz/backend/internal/promptmodule"
 )
 
 const (
@@ -69,13 +67,14 @@ type Schedule struct {
 }
 
 type Loop struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Prompt   string   `json:"prompt"`
-	Schedule Schedule `json:"schedule"`
-	Status   string   `json:"status"`
-	Runtime  string   `json:"runtime"`
-	ACPAgent string   `json:"acp_agent,omitempty"`
+	ID          string   `json:"id"`
+	WorkspaceID string   `json:"workspace_id,omitempty"`
+	Name        string   `json:"name"`
+	Prompt      string   `json:"prompt"`
+	Schedule    Schedule `json:"schedule"`
+	Status      string   `json:"status"`
+	Runtime     string   `json:"runtime"`
+	ACPAgent    string   `json:"acp_agent,omitempty"`
 	// ModelProvider/Model override the Settings > Agents defaults for runs.
 	// Empty ReasoningEffort follows settings; "none" explicitly clears it.
 	ModelProvider   string    `json:"model_provider,omitempty"`
@@ -92,7 +91,9 @@ type Loop struct {
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 	// BotID is the thread of the bot that owns this routine.
-	BotID       string   `json:"bot_id"`
+	BotID string `json:"bot_id"`
+	// SpaceID is the project the routine works for; its runs are threads in it.
+	SpaceID     string   `json:"space_id,omitempty"`
 	Trigger     *Trigger `json:"trigger,omitempty"`
 	WhenMissed  string   `json:"when_missed"`
 	Thread      string   `json:"thread"`
@@ -132,6 +133,7 @@ type SeenEvent struct {
 }
 
 type CreateLoop struct {
+	WorkspaceID     string
 	Name            string
 	Prompt          string
 	Schedule        Schedule
@@ -143,6 +145,7 @@ type CreateLoop struct {
 	ReasoningEffort string
 	Directory       string
 	BotID           string
+	SpaceID         string
 	Trigger         *Trigger
 	WhenMissed      string
 	Thread          string
@@ -162,6 +165,7 @@ type UpdateLoop struct {
 	Directory       *string
 	Trigger         *Trigger
 	BotID           *string
+	SpaceID         *string
 	WhenMissed      *string
 	Thread          *string
 	KeepRunning     *bool
@@ -169,17 +173,22 @@ type UpdateLoop struct {
 	RescheduleAt    time.Time
 }
 
-// BoardSummary identifies a Jaz board a loop's widget can be assigned to.
-type BoardSummary struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	IsDefault bool   `json:"is_default"`
+// Projects says why a project holds its routines' runs: it is paused or
+// archived. An unknown project is an error.
+type Projects interface {
+	Hold(spaceID string) (string, error)
 }
 
-// BoardService assigns a loop's widget to Jaz boards. Assignment is the widget
-// enablement: a loop with no board has no widget. The widgets service
-// implements it; loops only needs these loop-facing operations, which keeps
-// widget types from leaking across the package boundary.
+// BoardSummary identifies a Jaz board a loop's app can be a tile on.
+type BoardSummary struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// BoardService puts a loop's app on Jaz boards. A loop publishes an app only
+// while it is on a board. The boards service implements it; loops only needs
+// these loop-facing operations, which keeps board types from leaking across
+// the package boundary.
 type BoardService interface {
 	ListBoards() ([]BoardSummary, error)
 	ValidateBoardIDs(boardIDs []string) error
@@ -235,10 +244,9 @@ type Execution struct {
 	// Thread is ThreadMain for a turn in the loop's bot's thread, ThreadChild
 	// for a child thread that reports to that bot, and empty for a thread of
 	// the run's own.
-	Thread                 string
-	SystemPromptExtensions promptmodule.Modules
-	ArtifactSurface        string
-	Controller             RunController
+	Thread          string
+	ArtifactSurface string
+	Controller      RunController
 }
 
 type Executor interface {

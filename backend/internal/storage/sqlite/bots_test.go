@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func TestBotRecordAndRoutineOwnershipRoundTrip(t *testing.T) {
@@ -27,6 +27,7 @@ func TestBotRecordAndRoutineOwnershipRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	record.Pinned = 1
+	record.WorkspaceID = storage.LocalWorkspaceID
 	loaded, err := store.LoadBot(thread.ID)
 	if err != nil || !reflect.DeepEqual(loaded, record) {
 		t.Fatalf("loaded bot = %+v, %v", loaded, err)

@@ -2,10 +2,12 @@ package acp
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 func (m *Manager) Status(ref string) (Job, error) {
@@ -42,6 +44,21 @@ func (m *Manager) WithStoppedSessions(ids []string, remove func() error) error {
 		}
 	}
 	return remove()
+}
+
+func (m *Manager) HasActiveTurn() bool {
+	m.mu.RLock()
+	jobs := slices.Collect(maps.Values(m.jobsByID))
+	m.mu.RUnlock()
+	for _, job := range jobs {
+		job.mu.RLock()
+		active := job.State == StateStarting || job.State == StateRunning
+		job.mu.RUnlock()
+		if active {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) List() []Job {

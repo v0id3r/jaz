@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/oauthbroker"
-	"github.com/wins/jaz/backend/internal/tools"
-	integrationoauth "github.com/wins/jaz/backend/pkg/integrations/oauth"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/oauthbroker"
+	"github.com/gluonfield/jaz/backend/internal/tools"
+	integrationoauth "github.com/gluonfield/jaz/backend/pkg/integrations/oauth"
 	"golang.org/x/oauth2"
 )
 
@@ -27,12 +27,11 @@ func TestOAuthRejectsUnadvertisedS256(t *testing.T) {
 		t.Run(fmt.Sprint(methods), func(t *testing.T) {
 			srv := mockAuthServer(t, map[string]any{"code_challenge_methods_supported": methods})
 			handler := newOAuthHandler(mcpconfig.Server{ID: "pkce", URL: srv.URL + "/mcp"}, newMemTokenStore(), http.DefaultClient, nil)
-			handler.mode = oauthModeInteractive
 			handler.fetch = func(context.Context, string) (mcpconfig.AuthorizationResponse, error) {
 				t.Error("opened authorization without S256 support")
 				return mcpconfig.AuthorizationResponse{}, nil
 			}
-			if err := handler.AuthorizeFromMetadata(t.Context()); err == nil || !strings.Contains(err.Error(), "PKCE") {
+			if err := handler.authorize(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "PKCE") {
 				t.Fatalf("authorization error = %v", err)
 			}
 			if srv.registrations != 0 {
@@ -52,8 +51,7 @@ func TestOAuthMissingMetadataDoesNotGuessEndpoints(t *testing.T) {
 	}))
 	defer srv.Close()
 	handler := newOAuthHandler(mcpconfig.Server{ID: "missing", URL: srv.URL + "/mcp", OAuth: mcpconfig.OAuthConfig{Issuer: srv.URL}}, newMemTokenStore(), srv.Client(), nil)
-	handler.mode = oauthModeInteractive
-	if err := handler.AuthorizeFromMetadata(t.Context()); err == nil || !strings.Contains(err.Error(), "S256") || posts != 0 {
+	if err := handler.authorize(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "S256") || posts != 0 {
 		t.Fatalf("missing metadata: err=%v posts=%d", err, posts)
 	}
 }
@@ -64,10 +62,9 @@ func TestOAuthRegistrationFailureExplainsSetup(t *testing.T) {
 			srv := mockAuthServer(t, nil)
 			srv.registrationStatus = status
 			handler := newOAuthHandler(mcpconfig.Server{ID: "protected", URL: srv.URL + "/mcp"}, newMemTokenStore(), srv.Client(), nil)
-			handler.mode = oauthModeInteractive
 			handler.redirectURL = "https://local.example/v1/mcp/oauth/callback"
 			handler.broker = oauthbroker.Broker{URL: "https://broker.example/oauth/callback"}
-			err := handler.AuthorizeFromMetadata(t.Context())
+			err := handler.authorize(t.Context(), nil)
 			for _, want := range []string{"authenticated registration", "https://broker.example/oauth/callback", "configure an OAuth client ID", "S256 PKCE"} {
 				if err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("error = %v; want %q", err, want)
@@ -382,7 +379,7 @@ func TestOAuthCallbackAndRefreshCompatibility(t *testing.T) {
 					t.Fatalf("loopback callback accepted wrong state: status = %d", response.StatusCode)
 				}
 			}
-			if duplicate := manager.Authorize(ctx, server, options); !strings.Contains(duplicate.Error, "already in progress") {
+			if duplicate := manager.Authorize(ctx, server, options); duplicate.AuthURL != status.AuthURL {
 				t.Fatalf("overlapping sign-in = %+v", duplicate)
 			}
 			if err := manager.CompleteAuthorization(ctx, mcpconfig.AuthorizationResponse{State: "wrong-state", Code: "forged-code", Error: ""}); err == nil {
@@ -414,7 +411,7 @@ func TestOAuthCallbackAndRefreshCompatibility(t *testing.T) {
 			if test.rejectTools {
 				body, err := io.ReadAll(res.Body)
 				res.Body.Close()
-				if res.StatusCode != http.StatusBadRequest || err != nil || !strings.Contains(string(body), "MCP server rejected the new OAuth grant") {
+				if res.StatusCode != http.StatusBadRequest || err != nil || !strings.Contains(string(body), "HTTP 403") {
 					t.Fatalf("rejected grant callback = %d %s, %v", res.StatusCode, body, err)
 				}
 				return
@@ -480,7 +477,6 @@ func TestOAuthResponseIssuerValidation(t *testing.T) {
 			srv := mockAuthServer(t, map[string]any{"authorization_response_iss_parameter_supported": test.advertised})
 			store := newMemTokenStore()
 			handler := newOAuthHandler(mcpconfig.Server{ID: "issuer", URL: srv.URL + "/mcp"}, store, srv.Client(), nil)
-			handler.mode = oauthModeInteractive
 			handler.redirectURL = "https://jaz.example/v1/mcp/oauth/callback"
 			handler.fetch = func(_ context.Context, authURL string) (mcpconfig.AuthorizationResponse, error) {
 				u, _ := url.Parse(authURL)
@@ -490,7 +486,7 @@ func TestOAuthResponseIssuerValidation(t *testing.T) {
 				}
 				return mcpconfig.AuthorizationResponse{State: u.Query().Get("state"), Code: "approved-code", Issuer: issuer, Error: test.failure}, nil
 			}
-			err := handler.AuthorizeFromMetadata(t.Context())
+			err := handler.authorize(t.Context(), nil)
 			if test.wantError {
 				if err == nil || !strings.Contains(err.Error(), "issuer") || strings.Contains(err.Error(), "untrusted-provider-error") || srv.tokenForm != nil {
 					t.Fatalf("issuer rejection: err=%v token=%v", err, srv.tokenForm)
@@ -516,8 +512,7 @@ func TestOAuthBindsPreregisteredClientToIssuer(t *testing.T) {
 				store.SaveToken(t.Context(), server.TokenID(), integrationoauth.Token{ClientID: "registered", Issuer: "https://original.example"})
 			}
 			handler := newOAuthHandler(server, store, srv.Client(), nil)
-			handler.mode = oauthModeInteractive
-			err := handler.AuthorizeFromMetadata(t.Context())
+			err := handler.authorize(t.Context(), nil)
 			if err == nil || !strings.Contains(err.Error(), "authorization server") || srv.registrations != 0 || srv.tokenForm != nil {
 				t.Fatalf("issuer binding: err=%v registrations=%d token=%v", err, srv.registrations, srv.tokenForm)
 			}
@@ -535,13 +530,12 @@ func TestDCRSelectsApplicationTypeFromCallback(t *testing.T) {
 		t.Run(test.callback, func(t *testing.T) {
 			srv := mockAuthServer(t, nil)
 			handler := newOAuthHandler(mcpconfig.Server{ID: "application", URL: srv.URL + "/mcp"}, newMemTokenStore(), srv.Client(), nil)
-			handler.mode = oauthModeInteractive
 			handler.redirectURL = test.callback
 			handler.fetch = func(_ context.Context, authURL string) (mcpconfig.AuthorizationResponse, error) {
 				u, _ := url.Parse(authURL)
 				return mcpconfig.AuthorizationResponse{State: u.Query().Get("state"), Code: "approved-code"}, nil
 			}
-			if err := handler.AuthorizeFromMetadata(t.Context()); err != nil {
+			if err := handler.authorize(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
 			if srv.registration.ApplicationType != test.application || srv.registration.RedirectURIs[0] != test.callback || srv.tokenForm.Get("redirect_uri") != test.callback {

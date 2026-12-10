@@ -3,12 +3,14 @@ package voice
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"time"
 
-	"github.com/wins/jaz/backend/internal/httpapi"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/voice/live"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/voice/live"
 )
 
 type Handler struct {
@@ -21,6 +23,7 @@ func NewHandler(service *live.Service, transcript *live.Transcript) *Handler {
 }
 
 func (h *Handler) Settings(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	var status live.Status
 	var err error
 	if r.Method == http.MethodPut {
@@ -32,6 +35,7 @@ func (h *Handler) Settings(w http.ResponseWriter, r *http.Request) {
 		status, err = h.service.SaveSettings(input)
 	} else {
 		status, err = h.service.Settings()
+		w.Header().Set("Server-Timing", fmt.Sprintf("voice_settings;dur=%.3f", time.Since(started).Seconds()*1000))
 	}
 	if err != nil {
 		writeError(w, err)
@@ -50,12 +54,36 @@ func (h *Handler) Connect(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, http.StatusBadRequest, err)
 		return
 	}
+	started := time.Now()
 	connection, err := h.service.Connect(r.Context(), input.SDP, input.Context, input.SessionID)
+	timing := connection.Timing
+	w.Header().Set("Server-Timing", fmt.Sprintf("voice_context;dur=%.3f, voice_auth;dur=%.3f, voice_upstream;dur=%.3f, voice_connect;dur=%.3f",
+		timing.Context.Seconds()*1000, timing.Auth.Seconds()*1000, timing.Upstream.Seconds()*1000, time.Since(started).Seconds()*1000))
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	writeVoiceHeaders(w, connection.Provider, connection.Voice)
 	httpapi.WriteJSON(w, http.StatusCreated, connection)
+}
+
+func (h *Handler) Prewarm(w http.ResponseWriter, r *http.Request) {
+	settings, err := h.service.Prewarm(r.Context())
+	writeVoiceHeaders(w, settings.Provider, settings.Voice)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeVoiceHeaders(w http.ResponseWriter, provider, voice string) {
+	if provider != "" {
+		w.Header().Set("X-Jaz-Voice-Provider", provider)
+	}
+	if voice != "" {
+		w.Header().Set("X-Jaz-Voice-Name", voice)
+	}
 }
 
 func (h *Handler) Transcript(w http.ResponseWriter, r *http.Request) {

@@ -7,31 +7,34 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
-	"github.com/wins/jaz/backend/internal/visualize"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
 )
 
 func TestPromptCombinesCoordinatorFiles(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "AGENTS.md", "agents")
-	write(t, root, "SOUL.md", "soul")
 
 	now := time.Date(2026, 6, 2, 9, 8, 7, 0, time.FixedZone("BST", 3600))
 	workspace := filepath.Join(root, "workspaces", "default")
-	prompt, err := prompt(context.Background(), root, workspace, "", "skills", nil, nil, false, visualize.SurfaceChat, now)
+	prompt, err := previewPrompt(context.Background(), root, workspace, "", "skills", nil, nil, false, visualize.SurfaceChat, now, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertOrder(t, prompt, "You are Jaz", "## Jaz platform", "## Runtime paths", root+": runtime state", filepath.Join(root, "workspaces", "default")+": default workspace.", "## AGENTS.md\n\nagents", "## SOUL.md\n\nsoul", "skills", "Date: June 2, 2026", "Time: 09:08:07 BST", "Timezone: BST (UTC+01:00)", "Weekday: Tuesday", "Current working directory: "+workspace, "Device: Desktop")
+	assertOrder(t, prompt, "You are Jaz", "## Jaz platform", "## Runtime paths", root+": runtime state", filepath.Join(root, "workspaces", "default")+": default workspace.", "## AGENTS.md\n\nagents", "skills", "Date: June 2, 2026", "Time: 09:08:07 BST", "Timezone: BST (UTC+01:00)", "Weekday: Tuesday", "Current working directory: "+workspace, "Device: Desktop")
+	if strings.Contains(prompt, "## SOUL.md") {
+		t.Fatalf("prompt must not include retired SOUL.md section:\n%s", prompt)
+	}
 }
 
 func TestPromptOmitsMissingFiles(t *testing.T) {
-	prompt, err := Prompt(t.TempDir(), "", "", "")
+	prompt, err := previewPrompt(context.Background(), t.TempDir(), "", "", "", nil, nil, false, visualize.SurfaceChat, time.Now(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prompt, "## AGENTS.md\n\n(empty)") || !strings.Contains(prompt, "## SOUL.md\n\n(empty)") {
-		t.Fatalf("missing files must render as (empty) sections:\n%s", prompt)
+	if !strings.Contains(prompt, "## AGENTS.md\n\n(empty)") || strings.Contains(prompt, "## SOUL.md") {
+		t.Fatalf("missing files must render AGENTS.md as (empty) and omit SOUL.md:\n%s", prompt)
 	}
 }
 
@@ -39,7 +42,7 @@ func TestPromptIgnoresHeartbeatFile(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "HEARTBEAT.md", "heartbeat")
 
-	prompt, err := Prompt(root, "", "", "")
+	prompt, err := previewPrompt(context.Background(), root, "", "", "", nil, nil, false, visualize.SurfaceChat, time.Now(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +83,7 @@ func TestPromptInjectsMemoryHorizons(t *testing.T) {
 	today := now.Local().Format("2006-01-02")
 	write(t, memoryRoot, "daily/"+today+".md", "# Daily\n\n- shipped provenance fields")
 
-	got, err := prompt(context.Background(), root, "", memoryRoot, "", nil, nil, false, visualize.SurfaceChat, now)
+	got, err := previewPrompt(context.Background(), root, "", memoryRoot, "", nil, nil, false, visualize.SurfaceChat, now, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +96,7 @@ func TestPromptInjectsMemoryHorizons(t *testing.T) {
 		"## memory/daily/"+today+".md", "shipped provenance fields",
 	)
 
-	missing, err := prompt(context.Background(), root, "", t.TempDir(), "", nil, nil, false, visualize.SurfaceChat, now)
+	missing, err := previewPrompt(context.Background(), root, "", t.TempDir(), "", nil, nil, false, visualize.SurfaceChat, now, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +110,7 @@ func TestPromptInjectsMemoryHorizons(t *testing.T) {
 		t.Fatalf("memory protocol should inject whenever memory is enabled:\n%s", missing)
 	}
 
-	disabled, err := prompt(context.Background(), root, "", "", "", nil, nil, false, visualize.SurfaceChat, now)
+	disabled, err := previewPrompt(context.Background(), root, "", "", "", nil, nil, false, visualize.SurfaceChat, now, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +119,7 @@ func TestPromptInjectsMemoryHorizons(t *testing.T) {
 	}
 }
 
-func TestPromptDoesNotTruncateMemorySections(t *testing.T) {
+func TestPromptCapsDailyMemoryAndKeepsStandingHorizons(t *testing.T) {
 	root := t.TempDir()
 	memoryRoot := t.TempDir()
 	write(t, root, "AGENTS.md", "agents")
@@ -129,22 +132,23 @@ func TestPromptDoesNotTruncateMemorySections(t *testing.T) {
 	}
 	now := time.Date(2026, 6, 10, 9, 0, 0, 0, time.UTC)
 	today := now.Local().Format("2006-01-02")
-	daily := "# Daily\n\n" + strings.Repeat("d", 1600) + " daily-tail"
-	write(t, memoryRoot, "daily/"+today+".md", daily)
+	header := "---\ndate: " + today + "\ntype: daily\n---\n\n# Daily " + today
+	recent := "* " + strings.Repeat("漢", 4_700) + "\n* Latest entry 🧠\n  Its continuation.\n\n## Open Loops"
+	daily := header + "\n\n## Notes\n\n- " + strings.Repeat("earlier ", 26_000) + "\n\n  Earlier continuation.\n" + recent
+	write(t, memoryRoot, "daily/"+today+".md", strings.ReplaceAll(daily, "\n", "\r\n"))
 
-	got, err := prompt(context.Background(), root, "", memoryRoot, "", nil, nil, false, visualize.SurfaceChat, now)
+	got, err := previewPrompt(context.Background(), root, "", memoryRoot, "", nil, nil, false, visualize.SurfaceChat, now, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, marker := range []string{"<truncated after", "<truncated before"} {
-		if !strings.Contains(got, marker) {
-			continue
-		}
-		t.Fatalf("memory prompt must not contain truncation marker %q in:\n%s", marker, got)
+	if strings.Contains(got, "Earlier continuation.") || strings.Contains(got, "earlier earlier") {
+		t.Fatal("prompt contains the old entry or a detached continuation")
 	}
-	for _, want := range []string{"long-tail", "short-tail", "daily-tail"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("memory prompt missing untruncated content %q in:\n%s", want, got)
-		}
+	assertOrder(t, got, longTerm, shortTerm, "## memory/daily/"+today+".md\n\n"+header,
+		"Earlier entries from today remain searchable via `memory_search`.", recent)
+	_, excerpt, _ := strings.Cut(got, "## memory/daily/"+today+".md\n\n")
+	excerpt, _, _ = strings.Cut(excerpt, "\n\nDate:")
+	if !utf8.ValidString(excerpt) || utf8.RuneCountInString(excerpt) > 5_000 {
+		t.Fatalf("daily excerpt has %d characters and valid UTF-8 = %v", utf8.RuneCountInString(excerpt), utf8.ValidString(excerpt))
 	}
 }

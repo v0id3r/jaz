@@ -2,11 +2,13 @@
 // events) into the ordered, filtered, grouped items the Transcript component
 // renders. Pure data — no JSX — so the component can memoize one buildTimeline
 // call per data change.
-import type { ACPEvent, ACPPermission, ACPToolCall, ChatMessage, MCPEntrypoint, SessionEvent } from '@/lib/api/types'
+import type { ACPEvent, ACPPermission, ChatMessage, MCPEntrypoint, SessionEvent } from '@/lib/api/types'
 import { isPresentedApp } from '@/lib/mcpApps'
 import { taskSurfaceFromEvent } from '@/lib/taskSurface'
 import { messageText } from '@/lib/messageText'
 import { isParentChildACPEvent, sessionEventCoalesceKey } from '@/lib/sessionEvents'
+import { isAppToolCall, parseAppToolOutput } from './appTool'
+import { isRunningToolStatus, type DisplayToolCall } from './toolPresentation'
 import { hasPermissionSurface, normalized } from './TranscriptUtils'
 
 export type TimelineItem =
@@ -20,10 +22,12 @@ export type TimelineItem =
       key: string
       header?: ActivityHeader
     }
+  // An app the agent saved: a deliverable, shown outside the folded work.
+  | { kind: 'app'; call: DisplayToolCall; at: number; key: string }
 
 export type ActivityEntry =
   | { kind: 'thought'; text: string; key: string }
-  | { kind: 'tool'; call: ACPToolCall; key: string }
+  | { kind: 'tool'; call: DisplayToolCall; key: string }
 
 export interface ActivityHeader {
   agent: string
@@ -71,6 +75,7 @@ function hasVisibleACPSurface(event: SessionEvent): boolean {
   }
   return Boolean(
     event.content ||
+      acp.images?.length ||
       acp.thought ||
       acp.error ||
       acp.tool_calls?.length ||
@@ -204,6 +209,35 @@ function groupActivities(items: TimelineItem[]): TimelineItem[] {
   return out
 }
 
+// A saved app leaves the activity that produced it and follows it as its own
+// item, once per call: a call repeated across activities shows where it was
+// last reported. A failed save stays behind as an ordinary tool row.
+function liftSavedApps(items: TimelineItem[]): TimelineItem[] {
+  const isApp = (entry: ActivityEntry): entry is Extract<ActivityEntry, { kind: 'tool' }> =>
+    entry.kind === 'tool' && isAppToolCall(entry.call) &&
+    (isRunningToolStatus(entry.call.status) || parseAppToolOutput(entry.call.raw_output) !== null)
+  const lastActivity = new Map<string, TimelineItem>()
+  for (const item of items) {
+    if (item.kind !== 'activity') continue
+    for (const entry of item.entries) {
+      if (isApp(entry)) lastActivity.set(entry.key, item)
+    }
+  }
+  if (!lastActivity.size) return items
+  return items.flatMap((item): TimelineItem[] => {
+    if (item.kind !== 'activity') return [item]
+    const work = item.entries.filter((entry) => !lastActivity.has(entry.key))
+    if (work.length === item.entries.length) return [item]
+    return [
+      ...(work.length ? [{ ...item, entries: work }] : []),
+      ...item.entries.flatMap((entry) =>
+        isApp(entry) && lastActivity.get(entry.key) === item
+          ? [{ kind: 'app' as const, call: entry.call, at: item.at, key: `app-${entry.key}` }]
+          : []),
+    ]
+  })
+}
+
 function markEventHeaders(items: TimelineItem[], sessionId?: string): void {
   let previousACP = ''
   for (const item of items) {
@@ -278,9 +312,10 @@ function textContent(item: TimelineItem): string | undefined {
 }
 
 // An item that reads as produced output rather than process. Result cards are
-// pulled from the flow before classification, so artifacts are the only anchor.
+// pulled from the flow before classification, so artifacts and saved apps are
+// the only anchors.
 function isOutcomeAnchor(item: TimelineItem): boolean {
-  return item.kind === 'event' && item.event.type === 'artifact'
+  return item.kind === 'app' || (item.kind === 'event' && item.event.type === 'artifact')
 }
 
 // Substance markers that separate an answer from a one-line preamble: a heading,
@@ -444,7 +479,8 @@ export function buildTimeline(
       if (event.type === 'mcp_app') return Boolean(event.mcp_app && isPresentedApp(event.mcp_app, entrypoints))
       if (!acp) {
         if (taskSurface) return true
-        return Boolean(event.content || event.permission || event.voice)
+        if (event.permission || event.voice) return true
+        return Boolean(event.content && (event.type === 'acp_message' || event.type === 'acp'))
       }
       if (!hasVisibleACPSurface(event)) return false
       // This page's own running state has nothing to render — drop the event
@@ -498,7 +534,7 @@ export function buildTimeline(
   // A live "working" indicator next to a question awaiting the user is noise.
   const anchored = [...(pendingPermissionIds.size ? [] : workingStatusItems), ...pendingCards]
   markEventHeaders([...chronologicalItems, ...anchored], sessionId)
-  const chronological = groupActivities(chronologicalItems)
+  const chronological = liftSavedApps(groupActivities(chronologicalItems))
   const turns = splitTurns(chronological)
   for (const turn of turns) {
     const hasWrittenReply = turn.items.some((item) => {

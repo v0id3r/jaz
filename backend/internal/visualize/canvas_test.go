@@ -10,14 +10,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gluonfield/jaz/backend/internal/canvas"
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/visualize"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/canvas"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
-	"github.com/wins/jaz/backend/internal/visualize"
 )
 
 func TestCanvasDiscoveryAndPresentationInAnOrdinaryThread(t *testing.T) {
@@ -48,13 +48,13 @@ func TestCanvasDiscoveryAndPresentationInAnOrdinaryThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	guide, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: visualize.ReadMeMCPToolName, Arguments: map[string]any{"modules": []string{"canvas", "diagram"}}})
+	guide, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: visualize.GuideMCPToolName, Arguments: map[string]any{"modules": []string{"canvas", "diagram"}}})
 	if err != nil || guide.IsError {
 		t.Fatalf("canvas discovery = %+v, %v", guide, err)
 	}
 	file := filepath.Join(boards.Dir(session.ID), canvas.FileName)
 	text := guide.Content[0].(*mcp.TextContent).Text
-	for _, want := range []string{file, `"pages":[`, "JSON Canvas 1.0", "visualise_show_canvas", "side-panel tab", "Diagram types"} {
+	for _, want := range []string{file, `"pages":[`, "JSON Canvas 1.0", "show_canvas", "side-panel tab", "Diagram types"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("canvas guide missing %q", want)
 		}

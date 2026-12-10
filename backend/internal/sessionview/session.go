@@ -1,13 +1,14 @@
 package sessionview
 
 import (
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type Response struct {
 	storage.Session
+	*storage.TranscriptCheckpoint
 	Goal    *goal.PublicState `json:"goal,omitempty"`
 	Actions *Actions          `json:"actions,omitempty"`
 	// Waiting is set while the thread holds a question or plan decision for
@@ -31,7 +32,7 @@ func Public(session storage.Session) Response {
 	session = Canonical(session)
 	publicGoal := goal.PublicStateFrom(session.Goal)
 	session.Goal = nil
-	response := Response{Session: session, Goal: publicGoal}
+	response := Response{Session: session, TranscriptCheckpoint: session.Transcript, Goal: publicGoal}
 	if SupportsCompact(session) {
 		response.Actions = &Actions{Compact: true}
 	}
@@ -62,7 +63,7 @@ func Canonical(session storage.Session) storage.Session {
 }
 
 func SupportsCompact(session storage.Session) bool {
-	if session.Runtime != storage.RuntimeACP {
+	if session.Backend == "cloud" || session.Runtime != storage.RuntimeACP {
 		return false
 	}
 	agent := session.ModelProvider

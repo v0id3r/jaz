@@ -1,13 +1,15 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/goal"
-	"github.com/wins/jaz/backend/internal/media"
+	"github.com/gluonfield/jaz/backend/internal/goal"
+	"github.com/gluonfield/jaz/backend/internal/media"
+	"github.com/gluonfield/jaz/protocol/prompt"
 )
 
 var ErrSessionNotFound = errors.New("session not found")
@@ -23,7 +25,8 @@ var ErrThreadRunning = errors.New("a turn holds the thread")
 var ErrQueueChanged = errors.New("queued selection changed")
 
 const (
-	RuntimeACP = "acp"
+	RuntimeACP       = "acp"
+	LocalWorkspaceID = "local"
 )
 
 const (
@@ -34,8 +37,9 @@ const (
 )
 
 const (
-	SourceLoopRun = "loop_run"
-	SourceBot     = "bot"
+	SourceLoopRun     = "loop_run"
+	SourceSwarmWorker = "swarm_worker"
+	SourceBot         = "bot"
 	// SourceBotWorker tags a thread a bot started for background work; its
 	// source id is the bot.
 	SourceBotWorker = "bot_worker"
@@ -45,6 +49,10 @@ const (
 	SourceMemoryDream  = "memory_dream"
 	SourceMemorySearch = "memory_search"
 	SourceMemorySource = "memory_source"
+	// SourceCloudLocalExec tags an internal local ACP execution runner bound to a
+	// canonical Cloud thread ID stored in SourceID.
+	SourceCloudLocalExec   = "cloud_local_exec"
+	SourceRetiredNativeMCP = "native_mcp_context"
 
 	// LegacySourceBrowserTask is retained only for persisted usage history.
 	LegacySourceBrowserTask = "browser_task"
@@ -54,11 +62,13 @@ const (
 	BlockTypeText              = "text"
 	BlockTypeVoiceContext      = "voice_context"
 	BlockTypeQuestionAnswer    = "question_answer"
+	BlockTypeClientRequest     = "client_request"
 	BlockTypeReasoning         = "reasoning"
 	BlockTypeTool              = "tool"
 	BlockTypeAttachment        = "attachment"
 	BlockTypeQuote             = "quote"
 	BlockTypeBrowserAnnotation = "browser_annotation"
+	BlockTypeReply             = "reply"
 )
 
 func SessionStatusForACPState(state, stopReason string) string {
@@ -78,14 +88,26 @@ func SessionStatusForACPState(state, stopReason string) string {
 }
 
 type RuntimeRef struct {
-	Type             string `json:"type"`
-	Agent            string `json:"agent,omitempty"`
-	SessionID        string `json:"session_id,omitempty"`
-	Cwd              string `json:"cwd,omitempty"`
-	ProjectPath      string `json:"project_path,omitempty"`
-	ArtifactSurface  string `json:"artifact_surface,omitempty"`
-	MCPServerPolicy  string `json:"mcp_server_policy,omitempty"`
-	DeferredMCPTools *bool  `json:"deferred_mcp_tools,omitempty"`
+	ExecutionMode            string `json:"execution_mode,omitempty"`
+	CloudCredentialProfileID string `json:"cloud_credential_profile_id,omitempty"`
+	Type                     string `json:"type"`
+	Agent                    string `json:"agent,omitempty"`
+	SessionID                string `json:"session_id,omitempty"`
+	Cwd                      string `json:"cwd,omitempty"`
+	ProjectPath              string `json:"project_path,omitempty"`
+	ArtifactSurface          string `json:"artifact_surface,omitempty"`
+	MCPServerPolicy          string `json:"mcp_server_policy,omitempty"`
+	DeferredMCPTools         *bool  `json:"deferred_mcp_tools,omitempty"`
+	// AdditionalDirectories are the session's further working directories
+	// beside Cwd.
+	AdditionalDirectories []RuntimeDirectory `json:"additional_directories,omitempty"`
+}
+
+// RuntimeDirectory is a further working directory of a session. ProjectPath is
+// the checkout a managed worktree in Cwd was made from.
+type RuntimeDirectory struct {
+	Cwd         string `json:"cwd"`
+	ProjectPath string `json:"project_path,omitempty"`
 }
 
 // Usage follows provider-facing token vocabulary: InputTokens includes cache
@@ -141,31 +163,38 @@ func (u Usage) Countable() bool {
 }
 
 type Session struct {
-	ID              string          `json:"id"`
-	Slug            string          `json:"slug"`
-	Title           string          `json:"title,omitempty"`
-	ManualTitle     bool            `json:"manual_title,omitempty"`
-	TitleLocked     bool            `json:"title_locked,omitempty"`
-	ParentID        string          `json:"parent_id,omitempty"`
-	Status          string          `json:"status"`
-	Turn            *Turn           `json:"turn,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	Runtime         string          `json:"runtime"`
-	RuntimeRef      *RuntimeRef     `json:"runtime_ref,omitempty"`
-	ModelProvider   string          `json:"model_provider,omitempty"`
-	Model           string          `json:"model,omitempty"`
-	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
-	Goal            *goal.State     `json:"goal,omitempty"`
-	Usage           Usage           `json:"usage,omitempty"`
-	QueuedMessages  []QueuedMessage `json:"queued_messages,omitempty"`
-	PendingSteer    *QueuedMessage  `json:"pending_steer_message,omitempty"`
-	SourceType      string          `json:"source_type,omitempty"`
-	SourceID        string          `json:"source_id,omitempty"`
-	Archived        bool            `json:"archived,omitempty"`
-	Pinned          bool            `json:"pinned,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	LastAttentionAt time.Time       `json:"last_attention_at"`
+	ID                     string          `json:"id"`
+	Slug                   string          `json:"slug"`
+	Title                  string          `json:"title,omitempty"`
+	ManualTitle            bool            `json:"manual_title,omitempty"`
+	TitleLocked            bool            `json:"title_locked,omitempty"`
+	ParentID               string          `json:"parent_id,omitempty"`
+	Status                 string          `json:"status"`
+	Turn                   *Turn           `json:"turn,omitempty"`
+	Error                  string          `json:"error,omitempty"`
+	Runtime                string          `json:"runtime"`
+	RuntimeRef             *RuntimeRef     `json:"runtime_ref,omitempty"`
+	ModelProvider          string          `json:"model_provider,omitempty"`
+	Model                  string          `json:"model,omitempty"`
+	ReasoningEffort        string          `json:"reasoning_effort,omitempty"`
+	Goal                   *goal.State     `json:"goal,omitempty"`
+	Usage                  Usage           `json:"usage,omitempty"`
+	QueuedMessages         []QueuedMessage `json:"queued_messages,omitempty"`
+	PendingSteer           *QueuedMessage  `json:"pending_steer_message,omitempty"`
+	SourceType             string          `json:"source_type,omitempty"`
+	SourceID               string          `json:"source_id,omitempty"`
+	WorkspaceID            string          `json:"workspace_id,omitempty"`
+	SpaceID                string          `json:"space_id,omitempty"`
+	Visibility             string          `json:"visibility,omitempty"`
+	RunID                  string          `json:"run_id,omitempty"`
+	OwnerUserID            string          `json:"owner_user_id,omitempty"`
+	PersonalSourcesEnabled bool            `json:"personal_sources_enabled,omitempty"`
+	Backend                string          `json:"backend,omitempty"`
+	Archived               bool            `json:"archived,omitempty"`
+	Pinned                 bool            `json:"pinned,omitempty"`
+	CreatedAt              time.Time       `json:"created_at"`
+	UpdatedAt              time.Time       `json:"updated_at"`
+	LastAttentionAt        time.Time       `json:"last_attention_at"`
 	// CompletedAt is when the thread's last successful turn ended, and
 	// CompletedTurnStartedAt when it started.
 	CompletedAt            time.Time `json:"completed_at,omitzero"`
@@ -178,6 +207,8 @@ type Session struct {
 	// BackgroundWork is set while the thread's agent holds a live background
 	// task, so an idle thread can still say it waits on one.
 	BackgroundWork bool `json:"background_work,omitempty"`
+
+	Transcript *TranscriptCheckpoint `json:"-"`
 }
 
 // Owner is the thread a thread works for: the bot whose subtask, group seat
@@ -197,22 +228,25 @@ func (s Session) PresentsToUser() bool {
 }
 
 type Turn struct {
-	StartedAt       time.Time      `json:"started_at,omitzero"`
-	ContinuationOf  time.Time      `json:"continuation_of,omitzero"`
-	PlanRequested   bool           `json:"plan_requested,omitempty"`
-	GoalRequested   bool           `json:"goal_requested,omitempty"`
-	ActiveOperation string         `json:"active_operation,omitempty"`
-	ParentVisible   bool           `json:"parent_visible,omitempty"`
-	NotifyParent    bool           `json:"notify_parent,omitempty"`
-	AllowSilence    bool           `json:"allow_silence,omitempty"`
-	Output          *TurnOutput    `json:"output,omitempty"`
-	PendingMessage  *QueuedMessage `json:"pending_message,omitempty"`
+	SwarmAuthorized bool            `json:"swarm_authorized,omitempty"`
+	StartedAt       time.Time       `json:"started_at,omitzero"`
+	ContinuationOf  time.Time       `json:"continuation_of,omitzero"`
+	PlanRequested   bool            `json:"plan_requested,omitempty"`
+	GoalRequested   bool            `json:"goal_requested,omitempty"`
+	ActiveOperation string          `json:"active_operation,omitempty"`
+	ParentVisible   bool            `json:"parent_visible,omitempty"`
+	NotifyParent    bool            `json:"notify_parent,omitempty"`
+	AllowSilence    bool            `json:"allow_silence,omitempty"`
+	Output          *TurnOutput     `json:"output,omitempty"`
+	PendingMessage  *QueuedMessage  `json:"pending_message,omitempty"`
+	NextAgent       *AgentSelection `json:"next_agent,omitempty"`
 	// Prompt records prepared input and its delivery state, separate from
 	// the user-facing transcript and the queue claim that preceded it.
 	Prompt *TurnPrompt `json:"prompt,omitempty"`
 	// Steers are the prepared messages sent into the running turn that its
 	// agent has not taken in yet, oldest first. A restart sends them on.
-	Steers []TurnPrompt `json:"steers,omitempty"`
+	Steers       []TurnPrompt `json:"steers,omitempty"`
+	NativeSteers []TurnPrompt `json:"native_steers,omitempty"`
 	// ParentOutput is the output of the parent turn this one's result opens:
 	// the exchange with another bot the parent was answering when it started
 	// this turn.
@@ -287,20 +321,24 @@ const (
 )
 
 type TurnPrompt struct {
-	State       PromptState  `json:"state,omitempty"`
-	Message     string       `json:"message"`
-	Attachments []Attachment `json:"attachments,omitempty"`
+	Input          *prompt.Input     `json:"input,omitempty"`
+	ProviderBlocks []json.RawMessage `json:"provider_blocks,omitempty"`
+	State          PromptState       `json:"state,omitempty"`
+	Message        string            `json:"message"`
+	Attachments    []Attachment      `json:"attachments,omitempty"`
 }
 
 // TurnUpdate is what input reaching a running turn changes in it.
 type TurnUpdate struct {
+	QueuedSteer                                *QueuedMessage
 	GoalRequested, ParentVisible, NotifyParent bool
 	// User makes the turn answer the user, whose words it took in, as a turn
 	// their message started does, ending the bot-to-bot exchange it was part
 	// of.
 	User bool
 	// Steer joins the turn's Steers.
-	Steer *TurnPrompt
+	Steer       *TurnPrompt
+	NativeSteer *TurnPrompt
 }
 
 type TurnOutput struct {
@@ -362,11 +400,7 @@ type TurnDelivery struct {
 	Message   QueuedMessage
 	// Closes are the commitments that close as done once the message is
 	// queued.
-	Closes []int64
-	// Wake queues the message to the bot SessionID only while some of its
-	// commitments stall without it having been woken about them, and records
-	// on those that it was.
-	Wake     bool
+	Closes   []int64
 	Fallback *QueuedMessage
 }
 
@@ -398,6 +432,7 @@ func SessionAttentionAt(session Session) time.Time {
 
 type Block struct {
 	Type       string      `json:"type"`
+	Role       string      `json:"role,omitempty"`
 	Text       string      `json:"text,omitempty"`
 	Comment    string      `json:"comment,omitempty"`
 	ID         string      `json:"id,omitempty"`
@@ -413,16 +448,22 @@ type Block struct {
 }
 
 type Message struct {
-	ThreadID  string    `json:"thread_id,omitempty"`
-	Seq       int64     `json:"seq"`
-	Role      string    `json:"role"`
-	Content   string    `json:"content"`
-	Reasoning string    `json:"reasoning,omitempty"`
-	Blocks    []Block   `json:"blocks"`
-	CreatedAt time.Time `json:"created_at"`
+	ProviderInput *prompt.Input `json:"-"`
+	ThreadID      string        `json:"thread_id,omitempty"`
+	Seq           int64         `json:"seq"`
+	Role          string        `json:"role"`
+	Content       string        `json:"content"`
+	Reasoning     string        `json:"reasoning,omitempty"`
+	Blocks        []Block       `json:"blocks"`
+	CreatedAt     time.Time     `json:"created_at"`
 	// FromUser explicitly records human authorship; unmarked messages never
 	// count as user activity.
-	FromUser bool `json:"from_user,omitempty"`
+	FromUser         bool   `json:"from_user,omitempty"`
+	ActorUserID      string `json:"actor_user_id,omitempty"`
+	ActorDisplayName string `json:"actor_display_name,omitempty"`
+	ActorEmail       string `json:"actor_email,omitempty"`
+	// Reactions is read from its own table and never stored with the message.
+	Reactions []Reaction `json:"reactions,omitempty"`
 }
 
 type CreateSession struct {
@@ -438,6 +479,7 @@ type CreateSession struct {
 	ReasoningEffort string
 	SourceType      string
 	SourceID        string
+	WorkspaceID     string
 	// Commitment is the open commitment of the bot SourceID that the thread
 	// serves.
 	Commitment int64
@@ -445,6 +487,7 @@ type CreateSession struct {
 
 type SessionFilter struct {
 	Query           string
+	WorkspaceID     string
 	After           *SessionPosition
 	ParentID        string
 	ParentOnly      bool
@@ -462,14 +505,15 @@ type SessionFilter struct {
 }
 
 type SessionPluginView struct {
-	ID        string
-	Title     string
-	Status    string
-	UpdatedAt time.Time
-	Folder    string
-	Seq       int64
-	Reference string
-	File      string
+	ID          string
+	WorkspaceID string
+	Title       string
+	Status      string
+	UpdatedAt   time.Time
+	Folder      string
+	Seq         int64
+	Reference   string
+	File        string
 }
 
 type SessionPosition struct {
@@ -478,6 +522,15 @@ type SessionPosition struct {
 }
 
 func SessionMatchesFilter(session Session, filter SessionFilter) bool {
+	if filter.WorkspaceID != "" {
+		ws := session.WorkspaceID
+		if ws == "" {
+			ws = LocalWorkspaceID
+		}
+		if ws != filter.WorkspaceID {
+			return false
+		}
+	}
 	if filter.Query != "" && !strings.Contains(strings.ToLower(session.Title+"\n"+session.Slug), strings.ToLower(filter.Query)) {
 		return false
 	}

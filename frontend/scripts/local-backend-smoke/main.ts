@@ -1,19 +1,18 @@
 import { app, BrowserWindow, session } from 'electron'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { createServer, type ServerResponse } from 'node:http'
 import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { installDroppedFileInspection } from '@main/fileActions'
 import { configureLocalBackendTransport } from '@main/localBackendTransport'
-import { configureAppPermissions, RENDERER_DOCUMENT } from '@main/permissions'
+import { configureAppPermissions, RENDERER_DOCUMENT, setTrustedRendererPath } from '@main/permissions'
 import { registerAppSchemes, serveRenderer } from '@main/rendererScheme'
 import { LOCAL_BACKEND_TRANSPORT_URL, LOCAL_BACKEND_URL } from '@shared/localBackend'
 import type { SessionMessages } from '@/lib/api/types'
 
 const output = process.env.JAZ_LOCAL_BACKEND_TEST_DIR!
 if (process.platform === 'darwin') app.setActivationPolicy('prohibited')
-app.disableHardwareAcceleration()
 app.setPath('userData', join(output, 'profile'))
 registerAppSchemes()
 let stage = 'startup'
@@ -23,8 +22,14 @@ async function run() {
   let cancelled = false
   let hanging = false
   let forbiddenHits = 0
+  let ungrantedAssetHits = 0
   let redirectedAuthorization = ''
   let remoteMutations = 0
+  const cloudWorkspace = { id: 'cloud', url: 'https://cloud.example', org_name: 'Cloud' }
+  let activeWorkspace = 'local'
+  const cloudStarted = new Set<string>()
+  const closedStreams = new Set<string>()
+  const stalledReads: ServerResponse[] = []
   const uploaded: string[] = []
   let initialPrompt = ''
   let visibleWindows = 0
@@ -35,17 +40,31 @@ async function run() {
     response.setHeader('Cache-Control', 'no-store')
     response.setHeader('Content-Type', 'application/json')
     const origin = request.headers.origin
-    if (origin && origin !== 'null') {
-      response.writeHead(403)
-      response.end('origin is not allowed')
-      return
-    }
-    if (origin) response.setHeader('Access-Control-Allow-Origin', origin)
-    response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Jaz-Client-Platform')
-    if (request.method === 'OPTIONS') {
-      response.writeHead(204)
-      response.end()
-      return
+    const isAssetGrant = path === '/v1/sessions/stored-chat/assets/model.glb' && url.searchParams.get('grant') === 'ag_fixture'
+    if (isAssetGrant) {
+      response.setHeader('Access-Control-Allow-Origin', '*')
+      response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+      response.setHeader('Access-Control-Allow-Headers', 'Range, If-Range')
+      response.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, Content-Type, ETag')
+      response.setHeader('Access-Control-Allow-Private-Network', 'true')
+      if (request.method === 'OPTIONS') {
+        response.writeHead(204)
+        response.end()
+        return
+      }
+    } else {
+      if (origin && origin !== 'null') {
+        response.writeHead(403)
+        response.end('origin is not allowed')
+        return
+      }
+      if (origin) response.setHeader('Access-Control-Allow-Origin', origin)
+      response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Jaz-Client-Platform')
+      if (request.method === 'OPTIONS') {
+        response.writeHead(204)
+        response.end()
+        return
+      }
     }
     if (path === '/health') {
       response.end(JSON.stringify({ ok: healthy, auth_required: true }))
@@ -57,13 +76,43 @@ async function run() {
       return
     }
     if (path === '/fixture/forbidden') forbiddenHits += 1
+    if (path === '/v1/sessions/stored-chat/assets/model.glb') {
+      if (url.searchParams.get('grant') !== 'ag_fixture' || request.headers.authorization) {
+        ungrantedAssetHits += 1
+        response.writeHead(401)
+        response.end('{"code":"unauthorized"}')
+        return
+      }
+      response.setHeader('Access-Control-Allow-Origin', '*')
+      response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+      response.setHeader('Access-Control-Allow-Headers', 'Range, If-Range')
+      response.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, Content-Type, ETag')
+      response.setHeader('Access-Control-Allow-Private-Network', 'true')
+      if (request.method === 'OPTIONS') {
+        response.writeHead(204)
+        response.end()
+        return
+      }
+      const asset = Buffer.from('GLTF01234567')
+      response.setHeader('Content-Type', 'model/gltf-binary')
+      response.setHeader('Accept-Ranges', 'bytes')
+      response.setHeader('ETag', '"asset-1"')
+      if (request.headers.range === 'bytes=0-3') {
+        response.writeHead(206, { 'Content-Range': 'bytes 0-3/12', 'Content-Length': '4' })
+        response.end(asset.subarray(0, 4))
+        return
+      }
+      response.writeHead(200, { 'Content-Length': String(asset.length) })
+      response.end(asset)
+      return
+    }
     if (path === '/fixture/remote-mutate') remoteMutations += 1
     if (path === '/fixture/redirected') {
       redirectedAuthorization = request.headers.authorization || ''
       response.end('{"redirected":true}')
       return
     }
-    const resource = path === '/fixture/image' || path === '/fixture/events'
+    const resource = path === '/fixture/image' || path === '/fixture/events' || path === '/v1/bots/events'
     if (resource ? url.searchParams.get('ticket') !== 'fixture-ticket' : request.headers.authorization !== 'Bearer jaz_fixture') {
       response.writeHead(401)
       response.end('{"code":"unauthorized"}')
@@ -95,7 +144,45 @@ async function run() {
       return
     }
     if (path === '/v1/auth/check') {
-      response.end(JSON.stringify({ ok: true, auth_kind: 'device', device_id: 'fixture', resource_ticket: { token: 'fixture-ticket', expires_at: new Date(Date.now() + 60_000).toISOString() } }))
+      response.end(JSON.stringify({ ok: true, auth_kind: 'bearer', resource_ticket: { token: 'fixture-ticket', expires_at: new Date(Date.now() + 60_000).toISOString() } }))
+      return
+    }
+    if (path === '/v1/cloud/status' || path === '/v1/cloud/switch') {
+      if (path.endsWith('/switch')) {
+        const chunks = []
+        for await (const chunk of request) chunks.push(chunk)
+        activeWorkspace = JSON.parse(Buffer.concat(chunks).toString()).workspace_id
+      }
+      const connected = activeWorkspace === cloudWorkspace.id
+      response.end(JSON.stringify({
+        active_workspace_id: activeWorkspace,
+        connected,
+        status: connected ? 'connected' : 'disconnected',
+        workspaces: [cloudWorkspace],
+      }))
+      return
+    }
+    if (activeWorkspace === 'cloud' && (path === '/v1/spaces' || path.endsWith('/events'))) {
+      if (path !== '/v1/bots/events') {
+        assert.equal(request.headers['x-jaz-cloud-workspace'], cloudWorkspace.id)
+      }
+      if (path.endsWith('/events')) {
+        response.setHeader('Content-Type', 'text/event-stream')
+        response.write(': open\n\n')
+        response.on('close', () => { closedStreams.add(path) })
+      } else {
+        stalledReads.push(response)
+      }
+      cloudStarted.add(url.pathname + url.search)
+      return
+    }
+    if (path === '/v1/spaces' && activeWorkspace === 'local') {
+      assert.equal(request.headers['x-jaz-cloud-workspace'], undefined)
+      response.end('{"spaces":[{"id":"local-project"}]}')
+      return
+    }
+    if (path === '/v1/sessions' && request.method === 'GET') {
+      response.end('{"sessions":[{"id":"local-thread"}]}')
       return
     }
     if (path === '/v1/sessions/stored-chat/messages') {
@@ -153,6 +240,7 @@ async function run() {
   assert.ok(address && typeof address !== 'string')
   const backend = `http://127.0.0.1:${address.port}`
   await app.whenReady()
+  setTrustedRendererPath(join(output, 'renderer', 'index.html'))
   configureAppPermissions(session.defaultSession)
   configureLocalBackendTransport(session.defaultSession, backend)
   installDroppedFileInspection()
@@ -245,6 +333,39 @@ async function run() {
   await evaluate('abort.abort()')
   assert.equal(await evaluate('hanging'), 'AbortError')
   await until(() => cancelled)
+  stage = 'animate the return to Local with Cloud fetches and streams stalled'
+  await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+  })
+  assert.equal(await evaluate('fixture.switchWorkspace("cloud")'), null)
+  await evaluate('fixture.showWorkspaceSwitcher()')
+  const cloudButton = `document.querySelector('button[aria-label="Workspace: Cloud"]')`
+  await until(() => evaluate(`Boolean(${cloudButton})`))
+  await evaluate('fixture.startCloudReads()')
+  await until(() => cloudStarted.size === 8)
+  await evaluate(`${cloudButton}.click()`)
+  const localRow = `[...document.querySelectorAll('[role="menuitemradio"]')].find(row => row.textContent.trim() === 'Local')`
+  await until(() => evaluate(`Boolean(${localRow})`))
+  const passage = `document.querySelector('[role="status"][aria-label="Switching to Local"]')`
+  assert.equal(await evaluate(`(${localRow}).click(); Boolean(${passage}) && fixture.currentWorkspace() === 'cloud'`), true)
+  await until(() => evaluate(`fixture.currentWorkspace() === 'local' && !${passage}`))
+  const switched = await evaluate(`Promise.race([
+    (async () => ({
+      workspace: fixture.currentWorkspace(),
+      projects: await fixture.projects(),
+      threads: await fixture.sidebar(),
+      discarded: await fixture.cloudReads(),
+    }))(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Local switch waited for Cloud')), 3000)),
+  ])`)
+  assert.deepEqual(switched, {
+    workspace: 'local',
+    projects: [{ id: 'local-project' }],
+    threads: [{ id: 'local-thread' }],
+    discarded: Array(6).fill('AbortError'),
+  })
+  await until(() => closedStreams.size === 2)
+  for (const response of stalledReads) response.end('{}')
   stage = 'remote transport and redirects remain offline'
   assert.equal(await evaluate(`fetch(${JSON.stringify(backend + '/health')}).then(() => true, () => false)`), false)
   assert.equal(await evaluate(`fixture.remoteMutation(${JSON.stringify(backend)})`), false)
@@ -269,6 +390,44 @@ async function run() {
     document.body.append(frame)
   })`)
   assert.equal(forbiddenHits, 0)
+  stage = 'sandboxed srcDoc iframe streams single-file asset grant with Range'
+  const assetResult = await evaluate(`new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('sandboxed asset fetch timed out')), 5000)
+    addEventListener('message', event => {
+      if (event.data?.type === 'asset-grant-result') {
+        clearTimeout(timer)
+        resolve(event.data)
+      }
+    }, {once:true})
+    const frame = document.createElement('iframe')
+    frame.sandbox = 'allow-scripts allow-forms'
+    frame.srcdoc = ${JSON.stringify(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src ${LOCAL_BACKEND_TRANSPORT_URL}"></head><body><script>
+      (async () => {
+        const res = await fetch('${LOCAL_BACKEND_TRANSPORT_URL}/v1/sessions/stored-chat/assets/model.glb?grant=ag_fixture', {
+          headers: { Range: 'bytes=0-3' },
+          credentials: 'omit',
+        });
+        const text = await res.text();
+        let ungranted = 0;
+        try {
+          const bad = await fetch('${LOCAL_BACKEND_TRANSPORT_URL}/v1/sessions/stored-chat/assets/model.glb', { credentials: 'omit' });
+          ungranted = bad.status;
+        } catch {
+          ungranted = -1;
+        }
+        parent.postMessage({
+          type: 'asset-grant-result',
+          status: res.status,
+          range: res.headers.get('Content-Range'),
+          text,
+          ungranted,
+        }, '*');
+      })().catch((err) => parent.postMessage({ type: 'asset-grant-result', error: String(err) }, '*'));
+    </script></body></html>`)}
+    document.body.append(frame)
+  })`)
+  assert.deepEqual(assetResult, { type: 'asset-grant-result', status: 206, range: 'bytes 0-3/12', text: 'GLTF', ungranted: 403 })
+  assert.equal(ungrantedAssetHits, 0)
   stage = 'ordinary HTTP CORS and redirect credentials'
   await window.webContents.debugger.sendCommand('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 0, uploadThroughput: 0 })
   assert.equal(await evaluate(`fixture.get('/fixture/redirect').then(() => true, () => false)`), false)

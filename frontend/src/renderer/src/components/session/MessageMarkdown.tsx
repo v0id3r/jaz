@@ -10,6 +10,7 @@ import {
   type ComponentProps,
   type ComponentType,
   type ReactNode,
+  type Ref,
 } from 'react'
 import Markdown, { defaultUrlTransform, type Components, type ExtraProps, type Options } from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
@@ -18,13 +19,17 @@ import remarkMath from 'remark-math'
 import { Favicon } from '@/components/ui/Favicon'
 import { MarkdownImage, MarkdownImageLinkContext } from '@/components/session/MarkdownImage'
 import { skillsQuery, type SkillInfo } from '@/lib/api/skills'
-import { markdownImageSource } from '@/lib/markdownImages'
+import { markdownImageSource, withImageParam } from '@/lib/markdownImages'
 import { decoded, isPlainClick, markdownLinkTarget } from '@/lib/markdownLinks'
 import { remarkMathDelimiters } from '@/lib/markdownMath'
 import { remarkHeadingAnchors, remarkMarkdownDocuments } from '@/lib/markdownDocuments'
+import { rehypeStreamReveal, tableColumnWeights } from '@/lib/streamingMarkdown'
+import { useStreamReveal } from '@/lib/hooks/useStreamReveal'
+import { useSessionFileRawUrl } from '@/lib/hooks/useSessionFileRawUrl'
 import { MarkdownDocumentCard } from '@/components/session/MarkdownDocumentCard'
+import { MarkdownTable } from '@/components/session/MarkdownTable'
 import { MarkdownArtifactContext } from '@/components/session/MarkdownArtifact'
-import { findFileReferences, isMarkdownPath, parseFileReference, resolveFileLink } from '@shared/fileReader'
+import { findFileReferences, isFileURL, parseFileReference, resolveFileLink } from '@shared/fileReader'
 import { FileReaderLinkProvider, useFileLinks } from '@/lib/fileLinks'
 export { FileReaderLinkProvider } from '@/lib/fileLinks'
 import { CodeBlock } from './CodeBlock'
@@ -210,25 +215,50 @@ function mentionSigil(label: string): '$' | '@' | null {
 }
 
 type AnchorComponent = ComponentType<ComponentProps<'a'> & ExtraProps>
+type TableComponent = typeof MarkdownTable
 
-// Wide tables can't shrink below their column min-widths; left bare they force
-// the prose column wider than the viewport. A scroll wrapper (min-content 0)
-// keeps the table inside its own horizontal scroll without stretching the chat,
-// on the same card as a code block.
-const MarkdownTable: ComponentType<ComponentProps<'table'> & ExtraProps> = ({ node: _node, ...props }) => (
-  <div className="markdown-table my-3 max-w-full overflow-x-auto rounded-card bg-surface px-3.5 py-1 ring-1 ring-border/60">
-    <table {...props} />
-  </div>
-)
+// A reply's table sizes its columns from their longest cells instead of from
+// every cell, so rows arriving one by one leave the columns where they are.
+// Columns keep a width worth reading and the card scrolls when they outgrow it.
+const ReplyTable: TableComponent = ({ node, children, ...props }) => {
+  const weights = node ? tableColumnWeights(node) : []
+  const total = weights.reduce((sum, weight) => sum + weight, 0)
+  return (
+    <MarkdownTable {...props} className="reply-table" style={{ minWidth: `${total * 8}ch` }}>
+      <colgroup>
+        {weights.map((weight, column) => <col key={column} style={{ width: `${((100 * weight) / total).toFixed(2)}%` }} />)}
+      </colgroup>
+      {children}
+    </MarkdownTable>
+  )
+}
 
 const REMARK_PLUGINS = [remarkGfm, [remarkMath, { singleDollarTextMath: false }], remarkMathDelimiters, remarkFileReferences, remarkHeadingAnchors] satisfies Options['remarkPlugins']
 const CHAT_REMARK_PLUGINS = [...REMARK_PLUGINS, remarkConnectCards]
 const USER_REMARK_PLUGINS = [...CHAT_REMARK_PLUGINS, remarkLineBreaks]
+const REHYPE_PLUGINS = [[rehypeKatex, { trust: false }]] satisfies Options['rehypePlugins']
+const STREAMING_REHYPE_PLUGINS = [rehypeStreamReveal, ...REHYPE_PLUGINS]
 
 const MarkdownFileImage: NonNullable<Components['img']> = ({ src, ...props }) => {
   const files = useFileLinks()
+  const source = markdownImageSource(src ?? '', files?.documentPath)
+  if (source && 'path' in source && files?.sessionId) {
+    return <MarkdownSessionImage sessionId={files.sessionId} path={source.path} cloudRunId={files.cloudRunId} alt={props.alt} title={props.title} />
+  }
+  return <MarkdownImage {...props} src={source && 'url' in source ? source.url : undefined} />
+}
+
+function MarkdownSessionImage({ sessionId, path, cloudRunId, alt, title }: {
+  sessionId: string
+  path: string
+  cloudRunId?: string
+  alt?: string
+  title?: string
+}) {
   const imageId = useId()
-  return <MarkdownImage {...props} src={markdownImageSource(src ?? '', imageId, files?.sessionId, files?.documentPath)} />
+  const { url, pending, renewExpired } = useSessionFileRawUrl(sessionId, path, cloudRunId)
+  if (pending) return alt || null
+  return <MarkdownImage alt={alt} title={title} src={url && withImageParam(url, imageId)} renewExpired={renewExpired} />
 }
 
 function BaseMarkdown({
@@ -238,6 +268,9 @@ function BaseMarkdown({
   mentions,
   remarkPlugins = REMARK_PLUGINS,
   documentCards = false,
+  Table = MarkdownTable,
+  streaming = false,
+  rootRef,
 }: {
   text: string
   className: string
@@ -245,6 +278,9 @@ function BaseMarkdown({
   mentions?: ReadonlyMap<string, string>
   remarkPlugins?: NonNullable<Options['remarkPlugins']>
   documentCards?: boolean
+  Table?: TableComponent
+  streaming?: boolean
+  rootRef?: Ref<HTMLDivElement>
 }) {
   const files = useFileLinks()
   const plugins = useMemo<NonNullable<Options['remarkPlugins']>>(() => {
@@ -253,14 +289,14 @@ function BaseMarkdown({
     if (mentions?.size) plugins.push([remarkMentions, mentions])
     return plugins
   }, [documentCards, files, mentions, remarkPlugins])
-  const components = useMemo<Components>(() => ({ a: Link, img: MarkdownFileImage, pre: CodeBlock, table: MarkdownTable, 'connect-card': ConnectCard, 'markdown-document': MarkdownDocument }), [Link])
+  const components = useMemo<Components>(() => ({ a: Link, img: MarkdownFileImage, pre: CodeBlock, table: Table, 'connect-card': ConnectCard, 'markdown-document': MarkdownDocument }), [Link, Table])
   return (
-    <div className={className} data-markdown-root>
+    <div ref={rootRef} className={className} data-markdown-root>
       <Markdown
         remarkPlugins={plugins}
-        rehypePlugins={[[rehypeKatex, { trust: false }]]}
+        rehypePlugins={streaming ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
         components={components}
-        urlTransform={(url, key, node) => key === 'src' && node.tagName === 'img'
+        urlTransform={(url, key, node) => (key === 'src' && node.tagName === 'img') || isFileURL(url)
           ? url
           : (files ? resolveFileLink(url, files.documentPath) : parseFileReference(url)) || botIdFromTarget(url) ? url : defaultUrlTransform(url)}
       >
@@ -273,9 +309,9 @@ function BaseMarkdown({
 function MarkdownDocument({ path, label }: { path: string; label: string }) {
   const files = useFileLinks()!
   const openFile = files.onOpen
-  return <MarkdownDocumentCard sessionId={files.sessionId} file={{ path }} label={label} onOpen={openFile}
+  return <MarkdownDocumentCard sessionId={files.sessionId} cloudRunId={files.cloudRunId} file={{ path }} label={label} onOpen={openFile}
     renderContent={(content, documentPath) => (
-      <FileReaderLinkProvider sessionId={files.sessionId} documentPath={documentPath} onOpen={openFile}>
+      <FileReaderLinkProvider sessionId={files.sessionId} cloudRunId={files.cloudRunId} documentPath={documentPath} onOpen={openFile}>
         <RenderedMarkdown text={content} className="file-prose" artifactPreview />
       </FileReaderLinkProvider>
     )} />
@@ -284,7 +320,7 @@ function MarkdownDocument({ path, label }: { path: string; label: string }) {
 const MessageMarkdownLink: AnchorComponent = ({ children, href, ...props }) => {
   const label = textFromChildren(children)
   const sigil = mentionSigil(label)
-  if (sigil && typeof href === 'string' && href !== '') {
+  if (sigil && typeof href === 'string' && href !== '' && !isFileURL(href)) {
     return <MentionPill mention={{ sigil, name: label.slice(1), target: decoded(href, decodeURI) }} />
   }
   return <PlainMarkdownLink {...props} href={href}>{children}</PlainMarkdownLink>
@@ -354,6 +390,8 @@ const PlainMarkdownLink: AnchorComponent = ({ node: _node, children, href, ...pr
   }
 }
 
+// A Markdown document, wherever it is read: a file, a document card or a
+// published app. Its jaz-artifact fences run, or stand as titles in a preview.
 export const RenderedMarkdown = memo(function RenderedMarkdown({
   text,
   className = 'chat-prose',
@@ -363,12 +401,11 @@ export const RenderedMarkdown = memo(function RenderedMarkdown({
   className?: string
   artifactPreview?: boolean
 }) {
-  const files = useFileLinks()
   const artifacts = useContext(MarkdownArtifactContext)
   const scope = useMemo(() => ({
-    mode: files?.documentPath && isMarkdownPath(files.documentPath) ? artifactPreview ? 'preview' as const : 'live' as const : 'source' as const,
+    mode: artifactPreview ? 'preview' as const : 'live' as const,
     onSendPrompt: artifacts.onSendPrompt,
-  }), [artifactPreview, artifacts.onSendPrompt, files?.documentPath])
+  }), [artifactPreview, artifacts.onSendPrompt])
   return <MarkdownArtifactContext value={scope}><BaseMarkdown text={text} className={className} Link={PlainMarkdownLink} /></MarkdownArtifactContext>
 })
 
@@ -387,17 +424,12 @@ export const UserMessageMarkdown = memo(function UserMessageMarkdown({
 
 // Shared renderer for assistant prose: GitHub-flavored Markdown + LaTeX via KaTeX.
 // Memoized: the remark/rehype pipeline is the priciest per-item work in a
-// transcript, so it must only run when the text actually changes.
+// transcript, so it must only run when the text actually changes. Text that
+// grows while it is shown is a reply streaming in: it is shown at an even pace
+// and each word fades in.
 export const MessageMarkdown = memo(function MessageMarkdown({ text }: { text: string }) {
   const skills = useQuery(skillsQuery())
   const prepared = useMemo(() => linkifyKnownSkills(text, skills.data ?? []), [text, skills.data])
-  return <BaseMarkdown text={prepared} className="chat-prose" Link={MessageMarkdownLink} remarkPlugins={CHAT_REMARK_PLUGINS} documentCards />
-})
-
-const TEXT_REMARK_PLUGINS = [remarkGfm]
-
-// Markdown read as plain text for one-line previews: every element is
-// unwrapped to its text, so `**Deal**` reads Deal and a mention reads @Name.
-export const MarkdownText = memo(function MarkdownText({ text }: { text: string }) {
-  return <Markdown remarkPlugins={TEXT_REMARK_PLUGINS} allowedElements={[]} unwrapDisallowed>{text}</Markdown>
+  const reveal = useStreamReveal(prepared)
+  return <BaseMarkdown rootRef={reveal.root} text={reveal.text} streaming={reveal.streaming} className="chat-prose" Link={MessageMarkdownLink} remarkPlugins={CHAT_REMARK_PLUGINS} documentCards Table={ReplyTable} />
 })

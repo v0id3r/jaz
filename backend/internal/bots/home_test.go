@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 // acceptingQueue stands in for the durable turn queue, which takes every turn.
@@ -92,14 +92,14 @@ func TestBotChatsReceiveIdentityAndRoutineWorkersReceiveMemoryAccess(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		modules, err := Prompt(store, thread)
+		modules, err := Prompt(store, service.instructions, thread)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return modules.Strings()
 	}
 	routine := func(directory string) string {
-		return RoutineInstructions(store)(loops.Loop{BotID: bot.ID, Directory: directory}, loops.Run{})
+		return RoutineInstructions(store)(loops.Loop{BotID: bot.ID, Directory: directory}, loops.Run{}).Text
 	}
 
 	write(t, filepath.Join(home, memoryFile), "The user's dog is Biscuit.\n")
@@ -119,9 +119,9 @@ func TestBotChatsReceiveIdentityAndRoutineWorkersReceiveMemoryAccess(t *testing.
 	}
 }
 
-func TestBotWorkersReceiveTheOwnersMemoryAndLinkedWorkspacePaths(t *testing.T) {
+func TestLegacyBotWorkspacesRoundTripWithoutAffectingBotContext(t *testing.T) {
 	service, store, manager := newHomeService(t)
-	project := t.TempDir()
+	project := filepath.Join(t.TempDir(), "old-project")
 	bot, err := service.Create(t.Context(), CreateBot{Name: "VPN", Prompt: "Maintain the VPN project.", Workspaces: []string{project}})
 	if err != nil {
 		t.Fatal(err)
@@ -142,65 +142,27 @@ func TestBotWorkersReceiveTheOwnersMemoryAndLinkedWorkspacePaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if worker.RuntimeRef.Cwd != homeOf(t, store, bot.ID) {
+		t.Fatalf("worker used legacy workspace as cwd: %s", worker.RuntimeRef.Cwd)
+	}
+	if updated, err := service.Update(t.Context(), bot.ID, UpdateBot{Workspaces: &[]string{project, "/old-server/other"}}); err != nil || len(updated.Workspaces) != 2 {
+		t.Fatalf("legacy workspace wire update = %v, %v", updated.Workspaces, err)
+	}
+	botSession, err := store.LoadSession(bot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if modules, err := Prompt(store, service.instructions, botSession); err != nil || strings.Contains(modules.Text(), project) {
+		t.Fatalf("legacy workspace in bot prompt: %v, %v", modules, err)
+	}
 	prompt := strings.Join(modules.Strings(), "\n")
-	for _, expected := range []string{"MEMORY.md", homeOf(t, store, bot.ID), project, "AGENTS.md/SOUL.md", "not copied"} {
+	for _, expected := range []string{"MEMORY.md", homeOf(t, store, bot.ID)} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("worker context omitted %q: %s", expected, prompt)
 		}
 	}
-	if strings.Contains(prompt, "Maintain the VPN project.") || strings.Contains(prompt, "BOTS.md") {
+	if strings.Contains(prompt, "Maintain the VPN project.") || strings.Contains(prompt, "BOTS.md") || strings.Contains(prompt, project) {
 		t.Fatalf("worker inherited bot coordination policy: %s", prompt)
-	}
-}
-
-func TestBotWorkspaceEditsReachExistingWorkersAndValidateServerPaths(t *testing.T) {
-	service, store, manager := newHomeService(t)
-	first, next := t.TempDir(), t.TempDir()
-	bot, err := service.Create(t.Context(), CreateBot{Name: "Projects", Workspaces: []string{first}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	task, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: "inspect"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	worker, err := manager.CreateSession(t.Context(), acp.SpawnRequest{ParentID: bot.ID, Slug: "inspect", Commitment: task.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	paths := []string{next, next}
-	updated, err := service.Update(t.Context(), bot.ID, UpdateBot{Workspaces: &paths})
-	if err != nil || !slices.Equal(updated.Workspaces, []string{next}) {
-		t.Fatalf("workspace edit: %+v, %v", updated.Workspaces, err)
-	}
-	worker.RuntimeRef.SessionID = "existing-native-session"
-	note, version := TurnNote(store)(worker)
-	if !strings.Contains(note, next) || strings.Contains(note, first) {
-		t.Fatalf("worker did not receive new links: %q", note)
-	}
-	worker.PromptDigest = version
-	if note, _ := TurnNote(store)(worker); note != "" {
-		t.Fatalf("unchanged context repeated: %q", note)
-	}
-	invalid := []string{"relative-client-path"}
-	if _, err := service.Update(t.Context(), bot.ID, UpdateBot{Workspaces: &invalid}); err == nil {
-		t.Fatal("relative client path accepted")
-	}
-	missing := []string{filepath.Join(next, "missing")}
-	if _, err := service.Update(t.Context(), bot.ID, UpdateBot{Workspaces: &missing}); err == nil {
-		t.Fatal("missing server path accepted")
-	}
-	record, err := store.LoadBot(bot.ID)
-	if err != nil || !slices.Equal(record.Workspaces, []string{next}) {
-		t.Fatalf("failed edit changed saved links: %v, %v", record.Workspaces, err)
-	}
-	paths = []string{}
-	if _, err := service.Update(t.Context(), bot.ID, UpdateBot{Workspaces: &paths}); err != nil {
-		t.Fatal(err)
-	}
-	modules, err := WorkerPrompt(store, worker)
-	if err != nil || strings.Contains(modules.Text(), next) {
-		t.Fatalf("removed project still connected: %v, %v", modules, err)
 	}
 }
 
@@ -232,8 +194,8 @@ func TestABotIsToldToRereadItsFilesUntilATurnSucceedsAfterTheyChange(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		note, _ := TurnNote(store)(thread)
-		return note
+		note, _ := TurnNote(store, service.instructions)(thread)
+		return note.Text()
 	}
 	turn := func(id, status string) {
 		t.Helper()
@@ -247,7 +209,7 @@ func TestABotIsToldToRereadItsFilesUntilATurnSucceedsAfterTheyChange(t *testing.
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	memoryNote := "Your MEMORY.md changed since your last turn; read it again before you answer.\n\n"
+	memoryNote := "Your MEMORY.md changed since your last turn; read it again before you answer."
 
 	agents := filepath.Join(home, instructionsFile)
 	write(t, agents, "# Research\n")
@@ -286,10 +248,10 @@ func TestABotIsToldToRereadItsFilesUntilATurnSucceedsAfterTheyChange(t *testing.
 	if _, err := service.SaveFile(bot.ID, instructionsFile, "# Research\n\nAlways cite sources.\n", files[0].Version); err != nil {
 		t.Fatal(err)
 	}
-	if got := note(bot.ID); got != "Your BOTS.md changed since your last turn; read it again before you answer.\n\n" {
+	if got := note(bot.ID); got != "Your BOTS.md changed since your last turn; read it again before you answer." {
 		t.Fatalf("after the user edited BOTS.md the bot got %q", got)
 	}
-	if got := note(seat.ID); got != "Your BOTS.md and MEMORY.md changed since your last turn; read them again before you answer.\n\n" {
+	if got := note(seat.ID); got != "Your BOTS.md and MEMORY.md changed since your last turn; read them again before you answer." {
 		t.Fatalf("a group thread with no successful turn yet got %q", got)
 	}
 }
@@ -533,12 +495,15 @@ func TestActivityListsWhatABotDidAcrossItsThreads(t *testing.T) {
 	var lines []string
 	for _, item := range view.Owed {
 		for _, thread := range item.Threads {
-			lines = append(lines, fmt.Sprintf("#%d %s: %s %s %s", item.ID, item.Request, thread.ID, thread.Title, thread.State))
+			lines = append(lines, fmt.Sprintf("#%d %s: %s %s %s %s", item.ID, item.Request, thread.ID, thread.ParentID, thread.Title, thread.State))
 		}
 	}
 	if want := []string{
-		fmt.Sprintf("#%d Plan review: %s Plan review finished", commitments["Plan review"], finished),
-		fmt.Sprintf("#%d Queue fixes: %s Queue fixes working", commitments["Queue fixes"], working),
+		fmt.Sprintf("#%d Plan review: %s  Plan review finished", commitments["Plan review"], finished),
+		fmt.Sprintf("#%d Plan review: %s %s Diff review finished", commitments["Plan review"], diff, finished),
+		fmt.Sprintf("#%d Plan review: %s %s Design review gone", commitments["Plan review"], design, finished),
+		fmt.Sprintf("#%d Plan review: %s %s Second opinion finished", commitments["Plan review"], second, diff),
+		fmt.Sprintf("#%d Queue fixes: %s  Queue fixes working", commitments["Queue fixes"], working),
 	}; !slices.Equal(lines, want) {
 		t.Fatalf("owed =\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
@@ -550,7 +515,7 @@ func TestActivityListsWhatABotDidAcrossItsThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	if slices.ContainsFunc(delivered.Owed, func(task Owed) bool { return task.ID == commitments["Plan review"] }) || !slices.ContainsFunc(delivered.Items, func(item Activity) bool {
-		return item.Kind == "task" && item.Status == storage.CommitmentDone && item.Task.ID == commitments["Plan review"] && item.Task.Threads[0].ID == finished
+		return item.Kind == "task" && item.Status == storage.CommitmentDone && item.Task.ID == commitments["Plan review"] && len(item.Task.Threads) == 4 && item.Task.Threads[0].ID == finished
 	}) || slices.ContainsFunc(delivered.Items, func(item Activity) bool { return item.ThreadID == finished }) {
 		t.Fatalf("delivered work did not move from tasks to history as its task: %+v", delivered)
 	}
@@ -704,6 +669,153 @@ func TestActivityListsTheNewestThirtyShownRowsAcrossDays(t *testing.T) {
 	}
 	if len(view.Owed) != 1 || view.Owed[0].ID != open || len(view.Owed[0].Threads) != 1 || len(view.Started[chats[0]]) != 1 {
 		t.Fatalf("the open task or what a side chat started went missing: %+v, %+v", view.Owed, view.Started)
+	}
+}
+
+func TestActivityIncludesConnectedTaskThreadsBeyondTheActivityWindow(t *testing.T) {
+	service, store, _ := newHomeService(t)
+	bot, err := service.Create(t.Context(), CreateBot{Name: "Research"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().Add(-45 * 24 * time.Hour).Truncate(time.Millisecond)
+	recent := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	finishAt := func(id string, at time.Time) {
+		t.Helper()
+		if err := store.StartSessionTurn(id, storage.Turn{StartedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.FinishSessionTurn(id, storage.StatusIdle, "", at, nil); err != nil {
+			t.Fatal(err)
+		}
+		session, err := store.LoadSession(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !session.UpdatedAt.Equal(at) {
+			t.Fatalf("updated_at = %v, want %v", session.UpdatedAt, at)
+		}
+	}
+
+	openTask, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Name: "Long-running audit", Request: "Audit long-running threads"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWorker, err := store.CreateSession(storage.CreateSession{Slug: "old-worker", Title: "Old worker", ParentID: bot.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID, Commitment: openTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(oldWorker.ID, old)
+	oldChild, err := store.CreateSession(storage.CreateSession{Slug: "old-child", Title: "Old child", ParentID: oldWorker.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(oldChild.ID, old.Add(time.Minute))
+	recentGrandchild, err := store.CreateSession(storage.CreateSession{Slug: "recent-grandchild", Title: "Recent grandchild", ParentID: oldChild.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(recentGrandchild.ID, recent)
+
+	closedTask, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Name: "Completed audit", Request: "Finish older audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedWorker, err := store.CreateSession(storage.CreateSession{Slug: "closed-worker", Title: "Closed worker", ParentID: bot.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID, Commitment: closedTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(closedWorker.ID, old)
+	closedChild, err := store.CreateSession(storage.CreateSession{Slug: "closed-child", Title: "Closed child", ParentID: closedWorker.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(closedChild.ID, old.Add(2*time.Minute))
+	if _, err := service.Commit(bot.ID, Commit{ID: closedTask.ID, Status: storage.CommitmentDone, Message: "Delivered"}); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := service.Activity(bot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Owed) != 1 {
+		t.Fatalf("owed = %+v, want 1 open task", view.Owed)
+	}
+	wantOpen := []OwedThread{
+		{ID: oldWorker.ID, Title: "Old worker", State: "finished"},
+		{ID: oldChild.ID, ParentID: oldWorker.ID, Title: "Old child", State: "finished"},
+		{ID: recentGrandchild.ID, ParentID: oldChild.ID, Title: "Recent grandchild", State: "finished"},
+	}
+	if !slices.Equal(view.Owed[0].Threads, wantOpen) {
+		t.Fatalf("open task threads = %+v, want %+v", view.Owed[0].Threads, wantOpen)
+	}
+	if len(view.Started[oldWorker.ID]) != 1 || view.Started[oldWorker.ID][0].ThreadID != oldChild.ID {
+		t.Fatalf("started[oldWorker] = %+v, want [%s]", view.Started[oldWorker.ID], oldChild.ID)
+	}
+	if len(view.Started[oldChild.ID]) != 1 || view.Started[oldChild.ID][0].ThreadID != recentGrandchild.ID {
+		t.Fatalf("started[oldChild] = %+v, want [%s]", view.Started[oldChild.ID], recentGrandchild.ID)
+	}
+	if slices.ContainsFunc(view.Items, func(item Activity) bool { return item.Kind == "side_chat" }) {
+		t.Fatalf("descendant thread leaked as top-level side_chat: %+v", view.Items)
+	}
+	if len(view.Items) != 1 || view.Items[0].Kind != "task" || view.Items[0].Task == nil {
+		t.Fatalf("items = %+v, want 1 closed task", view.Items)
+	}
+	wantClosed := []OwedThread{
+		{ID: closedWorker.ID, Title: "Closed worker", State: "finished"},
+		{ID: closedChild.ID, ParentID: closedWorker.ID, Title: "Closed child", State: "finished"},
+	}
+	if !slices.Equal(view.Items[0].Task.Threads, wantClosed) {
+		t.Fatalf("closed task threads = %+v, want %+v", view.Items[0].Task.Threads, wantClosed)
+	}
+	if len(view.Started[closedWorker.ID]) != 1 || view.Started[closedWorker.ID][0].ThreadID != closedChild.ID {
+		t.Fatalf("started[closedWorker] = %+v, want [%s]", view.Started[closedWorker.ID], closedChild.ID)
+	}
+	tasks, err := service.Tasks(bot.ID)
+	if err != nil || len(tasks) != 1 || !slices.Equal(tasks[0].Threads, wantOpen) {
+		t.Fatalf("Tasks() = %+v, %v; want %+v", tasks, err, wantOpen)
+	}
+
+	// A running descendant of a closed task cut past activityShown stays visible
+	// as a standalone side_chat when its parent is not shown.
+	cutTask, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: "Cut closed task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutParent, err := store.CreateSession(storage.CreateSession{Slug: "cut-parent", Title: "Cut parent", ParentID: bot.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID, Commitment: cutTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(cutParent.ID, old)
+	cutChild, err := store.CreateSession(storage.CreateSession{Slug: "cut-child", Title: "Cut child rerun", ParentID: cutParent.ID, SourceType: storage.SourceBotWorker, SourceID: bot.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishAt(cutChild.ID, old.Add(time.Minute))
+	if err := store.DropCommitment(cutTask.ID, "Old", time.Now().UTC().Add(-20*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range activityShown {
+		newer, err := store.OpenCommitment(storage.Commitment{BotID: bot.ID, Request: fmt.Sprintf("Newer closed %d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DropCommitment(newer.ID, "Closed", time.Now().UTC().Add(-time.Duration(i+1)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.StartSessionTurn(cutChild.ID, storage.Turn{StartedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	withCut, err := service.Activity(bot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(withCut.Items, func(item Activity) bool {
+		return item.Kind == "side_chat" && item.ThreadID == cutChild.ID && item.Running
+	}) {
+		t.Fatalf("running rerun of a cut closed task vanished from Activity items: %+v, started=%+v", withCut.Items, withCut.Started)
 	}
 }
 

@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	jsonstore "github.com/wins/jaz/backend/internal/storage/json"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func newTwoAgentManager(t *testing.T, store acp.Store, workspace string) *acp.Manager {
@@ -38,10 +38,11 @@ func newTwoAgentManager(t *testing.T, store acp.Store, workspace string) *acp.Ma
 }
 
 func TestSwitchAgentStartsAFreshNativeSessionThatSurvivesARestart(t *testing.T) {
-	store, err := jsonstore.New(t.TempDir())
+	store, err := sqlite.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	workspace := t.TempDir()
 	manager := newTwoAgentManager(t, store, workspace)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

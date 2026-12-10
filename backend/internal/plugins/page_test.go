@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gluonfield/jaz/backend/internal/mcpsession"
+	"github.com/gluonfield/jaz/backend/internal/plugins/manifest"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/wins/jaz/backend/internal/mcpsession"
-	"github.com/wins/jaz/backend/internal/plugins/manifest"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/sessionevents"
-	"github.com/wins/jaz/backend/internal/storage"
-	"github.com/wins/jaz/backend/internal/storage/sqlite"
 )
 
 type pageSessions struct {
@@ -111,7 +111,7 @@ func TestPageFollowsStoredShowViewPresentations(t *testing.T) {
 		t.Fatal(err)
 	}
 	show(create("Escaping symlink", folder), "tenders/status", "escape.json")
-	for _, file := range []string{"../status.json", `nested\status.json`, "/status.json", "nested/status.json", `C:\status.json`, "..", "status.json\x00", " status.json"} {
+	for _, file := range []string{"../status.json", `nested\status.json`, "/status.json", "nested/../status.json", "nested//status.json", `C:\status.json`, "..", "status.json\x00", " status.json"} {
 		thread := create("Unsafe stored filename", folder)
 		show(thread, "tenders/status", "status.json")
 		if err := sessions.AppendSessionEvents(thread.ID, sessionevents.Event{Type: sessionevents.TypeArtifact, Artifact: &sessionevents.PresentationEvent{Kind: sessionevents.PresentationPluginView, View: &sessionevents.PluginView{Reference: "tenders/status", Title: "Unsafe", WidgetCode: "<p></p>", File: file}}}); err != nil {
@@ -174,9 +174,9 @@ func TestInstallRejectsInvalidPageViews(t *testing.T) {
 func TestInstallAcceptsSVGAndPNGAndHTTPSIconsAndRejectsUnsafePaths(t *testing.T) {
 	store := New(runtimefiles.New(t.TempDir()))
 	installed, err := installFiles(t, store, map[string]string{
-		"svg-plugin/plugin.json":  `{"name":"svg-plugin","logo":"./assets/icon.svg"}`,
+		"svg-plugin/plugin.json":     `{"name":"svg-plugin","logo":"./assets/icon.svg"}`,
 		"svg-plugin/assets/icon.svg": `<svg xmlns="http://www.w3.org/2000/svg"/>`,
-		"url-plugin/plugin.json":  `{"name":"url-plugin","logo":"https://example.com/icon.png"}`,
+		"url-plugin/plugin.json":     `{"name":"url-plugin","logo":"https://example.com/icon.png"}`,
 	})
 	if err != nil || len(installed) != 2 {
 		t.Fatalf("valid icons failed = %+v %v", installed, err)

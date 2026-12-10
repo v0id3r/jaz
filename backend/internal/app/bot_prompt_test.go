@@ -7,15 +7,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/acp"
-	"github.com/wins/jaz/backend/internal/bots"
-	"github.com/wins/jaz/backend/internal/coordinator"
-	"github.com/wins/jaz/backend/internal/memoryservice"
-	"github.com/wins/jaz/backend/internal/plugins"
-	"github.com/wins/jaz/backend/internal/runtimefiles"
-	"github.com/wins/jaz/backend/internal/sessioncontext"
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/acp"
+	"github.com/gluonfield/jaz/backend/internal/bots"
+	"github.com/gluonfield/jaz/backend/internal/cloudsync"
+	"github.com/gluonfield/jaz/backend/internal/coordinator"
+	"github.com/gluonfield/jaz/backend/internal/memoryservice"
+	"github.com/gluonfield/jaz/backend/internal/plugins"
+	"github.com/gluonfield/jaz/backend/internal/projects"
+	"github.com/gluonfield/jaz/backend/internal/runtimefiles"
+	"github.com/gluonfield/jaz/backend/internal/sessioncontext"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
@@ -69,7 +72,8 @@ func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = memory.Close() })
-	cfg, err := NewACPConfig(Config{}, store, "", memoryservice.New(memory, store, nil, ""), builder, nil, nil, nil, nil, nil, nil, nil, plugins.New(runtimefiles.New(root)), nil, nil)
+	inst := NewInstructionsStore(runtimefiles.New(root), store, cloudsync.New(store, nil), projects.New(runtimefiles.New(root), store, sessionevents.New()))
+	cfg, err := NewACPConfig(Config{}, store, inst, "", memoryservice.New(memory, store, nil, ""), builder, nil, nil, nil, nil, nil, nil, nil, plugins.New(runtimefiles.New(root)), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,16 +91,22 @@ func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				modules, err := cfg.ResumePrompt(thread)
+				modules, err := cfg.RuntimeContext(thread, "")
 				if err != nil {
 					t.Fatal(err)
 				}
-				note, version := cfg.TurnNote(thread)
-				platform, err := cfg.SystemPrompt.ACPPromptForContext(sessioncontext.WithSourceType(t.Context(), thread.SourceType), "", "chat")
+				notes, version := cfg.TurnNote(thread)
+				note := notes.Text()
+				scope := sessioncontext.WithSourceType(t.Context(), thread.SourceType)
+				platform, err := cfg.SystemPrompt.ACPPromptForContext(scope, "chat")
 				if err != nil {
 					t.Fatal(err)
 				}
-				prompt := platform + "\n" + modules.Text()
+				context, err := cfg.TurnContext(scope, "", "chat")
+				if err != nil {
+					t.Fatal(err)
+				}
+				prompt := platform + "\n" + context.Text() + "\n" + modules.Text()
 				isBot := thread.SourceType == storage.SourceBot || thread.SourceType == storage.SourceBotMember
 				for _, policy := range []string{"Global bot-only policy.", "This bot coordinates; delegate every engineering task.", "All engineering,"} {
 					if strings.Contains(prompt, policy) != isBot {
@@ -117,11 +127,13 @@ func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
 				for _, want := range []string{
 					"You are " + name + ", a Jaz bot",
 					"quick answers, decisions, quick coordination plans, task and memory coordination",
-					"read-only audits of returned reports, diffs, receipts and rendered results",
-					"All engineering, including substantive engineering planning and substantive product design, source investigation and diagnosis however brief, goes to implementation threads.",
+					"checking returned reports, receipts and rendered results",
+					"All engineering, including substantive engineering planning and substantive product design, source investigation, code diff review and diagnosis however brief, goes to implementation threads.",
 					"A new problem found during an audit goes back to an implementation thread for investigation.",
 					"create_thread for each independent task",
 					"continue existing work with send_message_to_thread",
+					"Start design or investigation threads that may lead to code with worktree: true",
+					"Open an extra thread on the same task only when work runs in parallel, needs a different agent or model, or the existing thread's context is full",
 					"Start implementation threads as part of your coordinator role",
 					"The thread receives platform instructions and memory and chooses its own approach",
 					"Follow robotics research.",
@@ -133,11 +145,8 @@ func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
 				if strings.Contains(prompt, "more than a few quick lookups") || strings.Contains(prompt, "### Tasks") != (thread.SourceType == storage.SourceBot) || strings.Contains(prompt, "A thread inherits your agent") != (thread.SourceType == storage.SourceBot) {
 					t.Fatalf("assembled prompt retained the effort exception or changed task/inheritance scope: %q", prompt)
 				}
-				if !strings.Contains(note, modules.Text()+"\n</bot_instructions>\n\n") {
+				if !strings.Contains(note, modules.Text()+"\n</bot_instructions>") {
 					t.Fatalf("identity refresh did not deliver the current assembled prompt once: %q", note)
-				}
-				if strings.Count(note, "All engineering,") != 1 || strings.Index(note, "All engineering,") > strings.Index(note, "This bot coordinates;") {
-					t.Fatal("an existing Codex bot did not receive its current coordinator policy once")
 				}
 				for _, rule := range []string{
 					"Never take an irreversible action, including sending email or messages, without the user's explicit consent for that specific action.",
@@ -145,8 +154,8 @@ func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
 					"Prior explicit authorization remains valid only within its approved scope; do not ask again while it still applies.",
 					"Changes to the action, message content, recipients or attachments require fresh approval.",
 				} {
-					if strings.Count(prompt, rule) != 1 || strings.Count(note, rule) != 1 {
-						t.Fatalf("assembled bot prompt and retained-session refresh must carry consent rule once: %q", rule)
+					if strings.Count(prompt, rule) != 1 || strings.Contains(note, rule) {
+						t.Fatalf("consent must live in the static platform policy: %q", rule)
 					}
 				}
 				if strings.Contains(prompt, "Ask first only before") || strings.Contains(note, "sending as the user") {
@@ -168,7 +177,7 @@ func TestBotDelegationPromptsAndIdentityRefresh(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if again, held := cfg.TurnNote(thread); again != "" || held != version {
+				if again, held := cfg.TurnNote(thread); len(again) != 0 || held != version {
 					t.Fatalf("successful delivery repeated the identity or changed its digest: %q, %q", again, held)
 				}
 			})

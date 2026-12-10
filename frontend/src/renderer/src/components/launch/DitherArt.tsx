@@ -15,10 +15,10 @@ import { useTheme } from '@/lib/theme'
 // dissolve paints only newly-appeared dots each frame (no full-canvas
 // repaints); the idle grain repaints only the handful of re-rolled cells per
 // tick.
-export type Silhouette = (g: OffscreenCanvasRenderingContext2D, w: number, h: number) => void
+type Silhouette = (g: OffscreenCanvasRenderingContext2D, w: number, h: number) => void
 
 // prettier-ignore
-export const BAYER8 = [
+const BAYER8 = [
   0, 32, 8, 40, 2, 34, 10, 42,
   48, 16, 56, 24, 50, 18, 58, 26,
   12, 44, 4, 36, 14, 46, 6, 38,
@@ -29,18 +29,18 @@ export const BAYER8 = [
   63, 31, 55, 23, 61, 29, 53, 21,
 ]
 
-export function hash(n: number): number {
+function hash(n: number): number {
   let x = (n + 0x9e3779b9) | 0
   x = Math.imul(x ^ (x >>> 16), 0x21f0aaad)
   x = Math.imul(x ^ (x >>> 15), 0x735a2d97)
   return (x ^ (x >>> 15)) >>> 0
 }
 
-type Dot = { x: number; y: number; color: string; alpha: number; seed: number; appear: number; ambient: boolean }
+type Dot = { x: number; y: number; color: string; alpha: number; appear: number }
 
 type Palette = { primary: string; strong: string; ink: string; rainbow: string[] }
 
-export function readPalette(): Palette {
+function readPalette(): Palette {
   const style = getComputedStyle(document.documentElement)
   const read = (name: string) => style.getPropertyValue(name).trim()
   return {
@@ -51,7 +51,7 @@ export function readPalette(): Palette {
   }
 }
 
-export function toneFor(seed: number, ambient: boolean, palette: Palette): string {
+function toneFor(seed: number, ambient: boolean, palette: Palette): string {
   const r = seed % 1000
   if (ambient) return r < 300 ? palette.ink : palette.primary
   if (r < 30) return palette.rainbow[seed % 5]
@@ -61,7 +61,7 @@ export function toneFor(seed: number, ambient: boolean, palette: Palette): strin
 }
 
 // The ordered-dither cut: a cell whose coverage reaches it becomes a dot.
-export const threshold = (x: number, y: number, seed: number) =>
+const threshold = (x: number, y: number, seed: number) =>
   0.92 * (0.7 * ((BAYER8[(y % 8) * 8 + (x % 8)] + 0.5) / 64) + 0.3 * ((seed % 4096) / 4096))
 
 function sample(draw: Silhouette, cols: number, rows: number, palette: Palette): Dot[] {
@@ -83,11 +83,11 @@ function sample(draw: Silhouette, cols: number, rows: number, palette: Palette):
       if (coverage > 0.05) {
         if (coverage < threshold(x, y, seed)) continue
         const base = coverage < 0.6 ? 0.55 + 0.25 * shade : 0.82 + 0.18 * shade
-        dots.push({ x, y, color: toneFor(seed, false, palette), alpha: base, seed, appear, ambient: false })
+        dots.push({ x, y, color: toneFor(seed, false, palette), alpha: base, appear })
       } else if (noise < 0.012) {
         // Sparse dust around the silhouette keeps the canvas reading as a
         // dithered field rather than a sticker on empty space.
-        dots.push({ x, y, color: toneFor(seed, true, palette), alpha: 0.09 + 0.08 * shade, seed, appear, ambient: true })
+        dots.push({ x, y, color: toneFor(seed, true, palette), alpha: 0.09 + 0.08 * shade, appear })
       }
     }
   }
@@ -95,74 +95,17 @@ function sample(draw: Silhouette, cols: number, rows: number, palette: Palette):
   return dots
 }
 
-const GRAIN_EPOCH_MS = 150
-
-// Where a dot of a new mark waits before it flies home, and when (0 to 1)
-// in the mark's entrance it sets off. The entrance is the mark's signature:
-// the order and the waiting place say what the step is about.
-export type Entrance = (x: number, y: number, cols: number, rows: number) => { x: number; y: number; at: number }
-
-// With an entrance, a new silhouette is built from the old one's dots: they
-// gather at the new mark's waiting places, then fly home in its entrance
-// order and overshoot a little. Spare old dots burst outward and fade; new
-// dots without an old one fade in where they wait.
-const MORPH_GATHER = 0.3
-const MORPH_SPREAD = 0.35
-const MORPH_FLIGHT = 0.4
-export const MORPH_SECONDS = MORPH_GATHER + MORPH_SPREAD + MORPH_FLIGHT
-
-export const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2)
-const overshoot = (t: number) => 1 + 2.4 * (t - 1) ** 3 + 1.4 * (t - 1) ** 2
-
-export const clamp01 = (t: number) => Math.min(1, Math.max(0, t))
-
-type Place = (d: Dot, x: number, y: number, alpha: number) => void
-
-// The morph as a painter of second `t`; it reports whether it is still moving.
-// Its last frame is the new art itself.
-function morph(from: Dot[], to: Dot[], enter: Entrance, cols: number, rows: number, place: Place) {
-  const old = from.filter((d) => !d.ambient).sort((a, b) => a.x - b.x)
-  const flights = to
-    .filter((d) => !d.ambient)
-    .map((d) => ({ d, wait: enter(d.x, d.y, cols, rows) }))
-    .sort((a, b) => a.wait.x - b.wait.x)
-    .map((f, i, all) => ({ ...f, source: old.length ? old[Math.floor((i * old.length) / all.length)] : undefined }))
-  const paired = new Set(flights.map((f) => f.source))
-  const spare = old.filter((d) => !paired.has(d))
-  const dust = to.filter((d) => d.ambient)
-  return (t: number) => {
-    const gather = easeInOut(clamp01(t / MORPH_GATHER))
-    for (const d of dust) place(d, d.x, d.y, d.alpha)
-    for (const d of spare) place(d, d.x + (d.x - cols / 2) * gather, d.y + (d.y - rows / 2) * gather, d.alpha * (1 - gather))
-    for (const { d, wait, source } of flights) {
-      const gathering = t < MORPH_GATHER
-      const [a, b] = gathering ? [source ?? wait, wait] : [wait, d]
-      const k = gathering ? gather : overshoot(clamp01((t - MORPH_GATHER - wait.at * MORPH_SPREAD) / MORPH_FLIGHT))
-      place(d, a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, source ? d.alpha : d.alpha * gather)
-    }
-    return t < MORPH_SECONDS
-  }
-}
-
 // The canvas footprint in CSS pixels: `cols × rows` cells, less the trailing gap.
-export const ditherSize = (cols: number, rows: number, dot = 3, gap = 1) => ({
+const ditherSize = (cols: number, rows: number, dot = 3, gap = 1) => ({
   width: cols * (dot + gap) - gap,
   height: rows * (dot + gap) - gap,
 })
 
-// Boot art plays its dissolve once per process. The launch screen, the
-// onboarding gate, and the onboarding screen each mount their own canvases;
-// without this, every handoff replays the build and the boot visibly blinks.
+// Keyed art plays its dissolve once per process: a remount paints it built,
+// where replaying the build would read as a blink.
 const BUILT_KEYS = new Set<string>()
 
-// Boot art on screen, as the launch splash needs it to land grains on its dots.
-export type Landing = { canvas: HTMLCanvasElement; key: string; width: number; pitch: number; dot: number; dots: Dot[] }
-
-// While the launch splash is up it owns the boot reveal: boot art paints built
-// at once, underneath, and lists itself so the splash can fly onto it.
-export const boot = { splash: false, landings: new Set<Landing>() }
-
-export function DitherArt({
+function DitherArt({
   draw,
   cols,
   rows,
@@ -172,7 +115,6 @@ export function DitherArt({
   waitForFonts = false,
   buildKey,
   label,
-  enter,
 }: {
   draw: Silhouette
   cols: number
@@ -183,10 +125,8 @@ export function DitherArt({
   waitForFonts?: boolean
   buildKey?: string
   label?: string
-  enter?: Entrance
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const shown = useRef<{ draw: Silhouette; dots: Dot[] }>(undefined)
   const effects = useEffectsEnabled()
   const reduced = useReducedMotion()
   const animate = effects && !reduced
@@ -209,102 +149,42 @@ export function DitherArt({
 
     let cancelled = false
     let raf = 0
-    let grainTimer = 0
-    let landing: Landing | undefined
     const built = buildKey ? BUILT_KEYS.has(buildKey) : false
 
     const start = () => {
       if (cancelled) return
       const palette = readPalette()
       const dots = sample(draw, cols, rows, palette)
-      const previous = shown.current
-      shown.current = { draw, dots }
-      if (buildKey) {
-        landing = { canvas, key: buildKey, width, pitch, dot, dots }
-        boot.landings.add(landing)
-      }
-
-      const paintDot = (d: Dot, color: string, alpha: number) => {
-        ctx.clearRect(d.x * pitch, d.y * pitch, dot, dot)
-        ctx.globalAlpha = alpha
-        ctx.fillStyle = color
-        ctx.fillRect(d.x * pitch, d.y * pitch, dot, dot)
-      }
-
-      const place: Place = (d, x, y, alpha) => {
-        ctx.globalAlpha = alpha
-        ctx.fillStyle = d.color
-        ctx.fillRect(Math.round(x) * pitch, Math.round(y) * pitch, dot, dot)
-      }
 
       const paint = (list: Dot[]) => {
-        for (const d of list) place(d, d.x, d.y, d.alpha)
+        for (const d of list) {
+          ctx.globalAlpha = d.alpha
+          ctx.fillStyle = d.color
+          ctx.fillRect(d.x * pitch, d.y * pitch, dot, dot)
+        }
         ctx.globalAlpha = 1
       }
 
-      if (!animate) {
+      if (built || !animate) {
         paint(dots)
         return
       }
 
-      // Idle grain: each tick restores last tick's cells, then re-rolls a
-      // small deterministic slice — a crawling-static texture for the cost of
-      // a few hundred rect ops per tick.
-      let epoch = 0
-      let rerolled: Dot[] = []
-      const grainTick = () => {
-        epoch++
-        for (const d of rerolled) paintDot(d, d.color, d.alpha)
-        rerolled = []
-        const count = Math.max(1, Math.floor(dots.length / 34))
-        for (let k = 0; k < count; k++) {
-          const d = dots[hash(epoch * 7919 + k) % dots.length]
-          const seed = hash(d.seed ^ Math.imul(epoch, 2654435761))
-          paintDot(d, toneFor(seed, d.ambient, palette), d.alpha)
-          rerolled.push(d)
+      const t0 = performance.now()
+      let index = 0
+      const frame = (now: number) => {
+        const t = (now - t0) / 1000 - delay
+        let next = index
+        while (next < dots.length && dots[next].appear <= t) next++
+        paint(dots.slice(index, next))
+        index = next
+        if (index < dots.length) {
+          raf = requestAnimationFrame(frame)
+        } else if (buildKey) {
+          BUILT_KEYS.add(buildKey)
         }
-        ctx.globalAlpha = 1
       }
-
-      const settle = () => {
-        if (buildKey) BUILT_KEYS.add(buildKey)
-        grainTimer = window.setInterval(grainTick, GRAIN_EPOCH_MS)
-      }
-
-      // Runs a painter of seconds since `delay` every frame, from this one on
-      // (the resize above already cleared the canvas), until it is done.
-      const play = (step: (t: number) => boolean) => {
-        const t0 = performance.now()
-        const frame = (now: number) => {
-          if (step((now - t0) / 1000 - delay)) {
-            raf = requestAnimationFrame(frame)
-            return
-          }
-          ctx.globalAlpha = 1
-          settle()
-        }
-        frame(t0)
-      }
-
-      if (enter && previous && previous.draw !== draw) {
-        const step = morph(previous.dots, dots, enter, cols, rows, place)
-        play((t) => {
-          ctx.clearRect(0, 0, width, height)
-          return step(t)
-        })
-      } else if (built || (buildKey && boot.splash)) {
-        paint(dots)
-        settle()
-      } else {
-        let index = 0
-        play((t) => {
-          let next = index
-          while (next < dots.length && dots[next].appear <= t) next++
-          paint(dots.slice(index, next))
-          index = next
-          return index < dots.length
-        })
-      }
+      frame(t0)
     }
 
     // Once built, fonts are certainly loaded — start synchronously so the
@@ -317,10 +197,8 @@ export function DitherArt({
     return () => {
       cancelled = true
       cancelAnimationFrame(raf)
-      window.clearInterval(grainTimer)
-      if (landing) boot.landings.delete(landing)
     }
-  }, [animate, draw, enter, cols, rows, dot, gap, pitch, width, height, delay, waitForFonts, buildKey, resolved, color])
+  }, [animate, draw, cols, rows, dot, gap, pitch, width, height, delay, waitForFonts, buildKey, resolved, color])
 
   return (
     <canvas
@@ -333,10 +211,10 @@ export function DitherArt({
   )
 }
 
-export const WORDMARK_FONT = "600 100px 'Inter Variable', 'Inter', sans-serif"
+const WORDMARK_FONT = "600 100px 'Inter Variable', 'Inter', sans-serif"
 const WORDMARK_ROWS = 48
 
-export const drawText =
+const drawText =
   (text: string): Silhouette =>
   (g, w, h) => {
     g.font = WORDMARK_FONT

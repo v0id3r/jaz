@@ -10,7 +10,7 @@ import (
 	acpschema "github.com/gluonfield/acp-transport/acp"
 	acpv2 "github.com/gluonfield/acp-transport/acp/v2"
 	"github.com/gluonfield/acp-transport/jsonrpc"
-	"github.com/wins/jaz/backend/internal/sessionevents"
+	"github.com/gluonfield/jaz/backend/internal/sessionevents"
 )
 
 // runPromptCallV2 sends a v2 prompt. The response only acknowledges the

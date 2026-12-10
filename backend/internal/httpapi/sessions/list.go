@@ -1,15 +1,17 @@
 package sessions
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/httpapi"
-	"github.com/wins/jaz/backend/internal/sessionview"
-	"github.com/wins/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/httpapi"
+	"github.com/gluonfield/jaz/backend/internal/sessionview"
+	"github.com/gluonfield/jaz/backend/internal/storage"
 )
 
 type sessionListStore interface {
@@ -17,11 +19,17 @@ type sessionListStore interface {
 	LastRootSession() (storage.Session, error)
 }
 
+type CloudSessionLister interface {
+	ActiveWorkspaceID() string
+	ListSessions(context.Context, bool) ([]storage.Session, error)
+}
+
 type ListHandler struct {
 	store sessionListStore
 	// waiting reports whether a thread holds a question or plan decision for
 	// the person; nil leaves every thread unmarked.
 	waiting func(string) bool
+	cloud   CloudSessionLister
 }
 
 type listResponse struct {
@@ -33,9 +41,63 @@ func NewListHandler(store sessionListStore, waiting func(string) bool) *ListHand
 	return &ListHandler{store: store, waiting: waiting}
 }
 
+func (h *ListHandler) WithCloud(cloud CloudSessionLister) *ListHandler {
+	h.cloud = cloud
+	return h
+}
+
 func (h *ListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.list(w, r, false)
+}
+
+func (h *ListHandler) CanonicalList(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("space_id") != "" {
+		if proxy, ok := h.cloud.(interface {
+			ProxyActiveWorkspace(http.ResponseWriter, *http.Request) bool
+		}); ok && proxy.ProxyActiveWorkspace(w, r) {
+			return
+		}
+		httpapi.WriteJSON(w, http.StatusOK, map[string]any{"threads": []sessionview.Response{}})
+		return
+	}
+	h.list(w, r, true)
+}
+
+func (h *ListHandler) list(w http.ResponseWriter, r *http.Request, canonical bool) {
 	query := r.URL.Query()
-	if query.Get("last") == "true" {
+	workspaceID := storage.LocalWorkspaceID
+	if h.cloud != nil {
+		workspaceID = h.cloud.ActiveWorkspaceID()
+	}
+	if !canonical && query.Get("last") == "true" {
+		if h.cloud != nil && workspaceID != storage.LocalWorkspaceID {
+			cloudSessions, cloudErr := h.cloud.ListSessions(r.Context(), false)
+			if cloudErr != nil {
+				httpapi.WriteError(w, http.StatusBadGateway, cloudErr)
+				return
+			}
+			filtered := filterCloudSessions(cloudSessions, storage.SessionFilter{RootOnly: true})
+			sortSessionsByAttention(filtered)
+			if len(filtered) == 0 {
+				httpapi.WriteError(w, http.StatusNotFound, fmt.Errorf("no root sessions found"))
+				return
+			}
+			httpapi.WriteJSON(w, http.StatusOK, sessionview.Public(filtered[0]))
+			return
+		}
+		if h.cloud != nil {
+			sessions, err := h.store.ListSessions(storage.SessionFilter{WorkspaceID: workspaceID, RootOnly: true, Limit: 1})
+			if err != nil {
+				httpapi.WriteError(w, http.StatusInternalServerError, err)
+				return
+			}
+			if len(sessions) == 0 {
+				httpapi.WriteError(w, http.StatusNotFound, fmt.Errorf("no root sessions found"))
+				return
+			}
+			httpapi.WriteJSON(w, http.StatusOK, sessionview.Public(sessions[0]))
+			return
+		}
 		session, err := h.store.LastRootSession()
 		if err != nil {
 			httpapi.WriteError(w, http.StatusNotFound, err)
@@ -55,11 +117,12 @@ func (h *ListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	filter := storage.SessionFilter{
 		Query:           strings.TrimSpace(query.Get("q")),
+		WorkspaceID:     workspaceID,
 		ParentID:        query.Get("parent_id"),
 		ParentOnly:      query.Has("parent_id"),
 		RootOnly:        query.Get("root") == "true",
 		Runtime:         query.Get("runtime"),
-		IncludeChildren: query.Get("include_children") == "true",
+		IncludeChildren: canonical || query.Get("include_children") == "true",
 		SourceType:      query.Get("source_type"),
 		SourceID:        query.Get("source_id"),
 		IncludeSourced:  query.Get("include_sourced") == "true",
@@ -87,9 +150,25 @@ func (h *ListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		filter.Limit++
 	}
 
-	sessions, err := h.store.ListSessions(filter)
-	if err != nil {
-		httpapi.WriteError(w, http.StatusInternalServerError, err)
+	var sessions []storage.Session
+	if h.cloud != nil && workspaceID != storage.LocalWorkspaceID {
+		if !filter.ParentOnly {
+			cloudSessions, cloudErr := h.cloud.ListSessions(r.Context(), filter.Archived)
+			if cloudErr == nil {
+				sessions = filterCloudSessions(cloudSessions, filter)
+				sortSessionsByAttention(sessions)
+			}
+		}
+	} else {
+		var err error
+		sessions, err = h.store.ListSessions(filter)
+		if err != nil {
+			httpapi.WriteError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if canonical {
+		httpapi.WriteJSON(w, http.StatusOK, map[string]any{"threads": sessionview.Responses(sessions)})
 		return
 	}
 	var nextCursor string
@@ -105,4 +184,48 @@ func (h *ListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	httpapi.WriteJSON(w, http.StatusOK, listResponse{Sessions: views, NextCursor: nextCursor})
+}
+
+func filterCloudSessions(items []storage.Session, filter storage.SessionFilter) []storage.Session {
+	q := strings.ToLower(filter.Query)
+	out := make([]storage.Session, 0, len(items))
+	for _, s := range items {
+		if filter.Runtime != "" && s.Runtime != filter.Runtime {
+			continue
+		}
+		if filter.SourceType != "" && s.SourceType != filter.SourceType {
+			continue
+		}
+		if filter.SourceID != "" && s.SourceID != filter.SourceID {
+			continue
+		}
+		if !filter.IncludeSourced && filter.SourceType == "" && s.SourceType != "" {
+			continue
+		}
+		if !filter.UpdatedSince.IsZero() && !s.UpdatedAt.After(filter.UpdatedSince) {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(s.Title), q) && !strings.Contains(strings.ToLower(s.ID), q) {
+			continue
+		}
+		if filter.After != nil {
+			at := storage.SessionAttentionAt(s)
+			if at.After(filter.After.AttentionAt) || (at.Equal(filter.After.AttentionAt) && s.ID <= filter.After.ID) {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func sortSessionsByAttention(items []storage.Session) {
+	sort.Slice(items, func(i, j int) bool {
+		ti := storage.SessionAttentionAt(items[i])
+		tj := storage.SessionAttentionAt(items[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return items[i].ID < items[j].ID
+	})
 }

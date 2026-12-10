@@ -7,8 +7,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/wins/jaz/backend/internal/loops"
-	"github.com/wins/jaz/backend/internal/storage/sqlite/generated/loopdb"
+	"github.com/gluonfield/jaz/backend/internal/loops"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	"github.com/gluonfield/jaz/backend/internal/storage/sqlite/generated/loopdb"
 )
 
 func (s *Store) NewLoopID() string {
@@ -28,7 +29,14 @@ func (s *Store) LoadLoop(id string) (loops.Loop, error) {
 }
 
 func (s *Store) ListLoops() ([]loops.Loop, error) {
-	rows, err := loopdb.New(s.db).ListLoops(context.Background(), loops.StatusDeleted)
+	return s.ListLoopsForWorkspace("")
+}
+
+func (s *Store) ListLoopsForWorkspace(workspaceID string) ([]loops.Loop, error) {
+	rows, err := loopdb.New(s.db).ListLoops(context.Background(), loopdb.ListLoopsParams{
+		DeletedStatus:     loops.StatusDeleted,
+		FilterWorkspaceID: workspaceID,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +138,13 @@ func (s *Store) SaveLoop(loop loops.Loop) error {
 	return upsertLoop(context.Background(), loopdb.New(s.db), loop)
 }
 
+// DeleteSpaceLoops deletes the routines of a deleted project.
+func (s *Store) DeleteSpaceLoops(spaceID string, at time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return loopdb.New(s.db).DeleteSpaceLoops(context.Background(), loopdb.DeleteSpaceLoopsParams{SpaceID: spaceID, UpdatedAtMs: loopTimeToMs(at)})
+}
+
 func (s *Store) SaveRun(run loops.Run) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -216,6 +231,8 @@ func upsertLoop(ctx context.Context, q *loopdb.Queries, loop loops.Loop) error {
 		WhenMissed:      loop.WhenMissed,
 		Thread:          loop.Thread,
 		KeepRunning:     boolInt(loop.KeepRunning),
+		WorkspaceID:     firstNonEmpty(loop.WorkspaceID, storage.LocalWorkspaceID),
+		SpaceID:         loop.SpaceID,
 	})
 }
 
@@ -238,6 +255,7 @@ func upsertRun(ctx context.Context, q *loopdb.Queries, run loops.Run) error {
 func loopFromDB(row loopdb.Loop) loops.Loop {
 	return loops.Loop{
 		ID:              row.ID,
+		WorkspaceID:     firstNonEmpty(row.WorkspaceID, storage.LocalWorkspaceID),
 		Name:            row.Name,
 		Prompt:          row.Prompt,
 		Schedule:        loops.Schedule{Kind: row.ScheduleKind, Expr: row.ScheduleExpr, Timezone: row.Timezone},
@@ -263,6 +281,7 @@ func loopFromDB(row loopdb.Loop) loops.Loop {
 		WhenMissed:      row.WhenMissed,
 		Thread:          row.Thread,
 		KeepRunning:     row.KeepRunning != 0,
+		SpaceID:         row.SpaceID,
 	}
 }
 

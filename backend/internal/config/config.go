@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/gluonfield/jaz/backend/internal/app"
+	"github.com/gluonfield/jaz/backend/internal/mcpconfig"
+	"github.com/gluonfield/jaz/backend/internal/provider"
+	openaiprovider "github.com/gluonfield/jaz/backend/internal/provider/openai"
+	openrouterprovider "github.com/gluonfield/jaz/backend/internal/provider/openrouter"
 	"github.com/joho/godotenv"
 	"github.com/spf13/viper"
-	"github.com/wins/jaz/backend/internal/app"
-	"github.com/wins/jaz/backend/internal/mcpconfig"
-	"github.com/wins/jaz/backend/internal/provider"
-	openaiprovider "github.com/wins/jaz/backend/internal/provider/openai"
-	openrouterprovider "github.com/wins/jaz/backend/internal/provider/openrouter"
 )
 
 type Config struct {
@@ -71,7 +71,6 @@ func Init() error {
 	_ = viper.BindEnv("openai.apikey", "OPENAI_API_KEY")
 	_ = viper.BindEnv("openrouter.apikey", "OPENROUTER_API_KEY")
 	_ = viper.BindEnv("jaz.skills.disablesync", "JAZ_SKILLS_DISABLE_SYNC")
-	_ = viper.BindEnv("jaz.devices.disablepairing", "JAZ_DISABLE_PAIRING")
 	_ = viper.BindEnv("jaz.push.keyid", "JAZ_APNS_KEY_ID")
 	_ = viper.BindEnv("jaz.push.teamid", "JAZ_APNS_TEAM_ID")
 	_ = viper.BindEnv("jaz.push.keyfile", "JAZ_APNS_KEY_FILE")

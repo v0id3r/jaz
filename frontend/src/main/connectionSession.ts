@@ -1,5 +1,5 @@
 import { ipcMain, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent, type WebFrameMain } from 'electron'
-import { isTrustedRendererURL, trustedWindow } from '@main/permissions'
+import { isTrustedRendererURL, setTrustedRendererPath, trustedWindow } from '@main/permissions'
 import {
   CONNECTION_SESSION_CHANNEL,
   LOCAL_SESSION_CHANNEL,
@@ -13,8 +13,10 @@ import {
 import type { DeviceIdentity, DeviceMetadata } from '@main/deviceIdentity'
 import { LOCAL_BACKEND_URL as LOCAL_URL } from '@shared/localBackend'
 
-type WindowDocument = { window: BrowserWindow; document: number; frame?: WebFrameMain; active: boolean }
+type WindowDocument = { window: BrowserWindow; document: number; frame?: WebFrameMain }
 type Dependencies = {
+  rendererPath: string
+  localEnabled?: boolean
   startLocal: () => Promise<{ ok: boolean; url?: string; key?: string; error?: string }>
   profile: () => DeviceIdentity & DeviceMetadata
   fetchWithKey: (url: string, init: RequestInit) => Promise<Response>
@@ -22,6 +24,7 @@ type Dependencies = {
 }
 
 export function createConnectionSession(deps: Dependencies) {
+  setTrustedRendererPath(deps.rendererPath)
   const windows = new Map<number, WindowDocument>()
   let owner: BrowserWindow | null = null
   let nextDocument = 0
@@ -30,10 +33,8 @@ export function createConnectionSession(deps: Dependencies) {
   let localFlight: { generation: number; promise: Promise<LocalSession>; settled: boolean } | null = null
 
   function authorize(event: IpcMainEvent | IpcMainInvokeEvent, document?: number): WindowDocument {
-    trustedWindow(event)
-    const record = windows.get(event.sender.id)
-    if (!record || !record.active || event.senderFrame !== event.sender.mainFrame || !isTrustedRendererURL(event.senderFrame.url) ||
-      (document !== undefined && record.document !== document)) {
+    const record = windows.get(trustedWindow(event))
+    if (!record || (document !== undefined && record.document !== document)) {
       throw new Error('Connection session requires the current app document')
     }
     return record
@@ -47,10 +48,11 @@ export function createConnectionSession(deps: Dependencies) {
     return record
   }
 
-  function deliver(record: WindowDocument): void {
-    const contents = record.window.webContents
-    if (!record.window.isDestroyed() && !contents.isDestroyed() && record.active && record.frame === contents.mainFrame && isTrustedRendererURL(record.frame.url)) {
-      record.frame.send(CONNECTION_SESSION_CHANNEL, { document: record.document, snapshot })
+  function deliver({ window, document, frame }: WindowDocument): void {
+    if (!frame || window.isDestroyed()) return
+    const contents = window.webContents
+    if (!contents.isDestroyed() && frame === contents.mainFrame && isTrustedRendererURL(frame.url)) {
+      frame.send(CONNECTION_SESSION_CHANNEL, { document, snapshot })
     }
   }
 
@@ -76,22 +78,14 @@ export function createConnectionSession(deps: Dependencies) {
     if (connectionOwner) {
       owner = window
     }
-    const record: WindowDocument = { window, document: ++nextDocument, active: false }
+    const record: WindowDocument = { window, document: ++nextDocument }
     windows.set(window.webContents.id, record)
-    window.webContents.on('did-start-navigation', (event) => {
-      if (!event.isMainFrame || event.isSameDocument) {
-        return
-      }
+    // A navigation that never commits leaves the current document and its subscribers intact.
+    window.webContents.on('did-navigate', () => {
       record.document = ++nextDocument
-      record.active = false
       record.frame = undefined
       if (window === owner && snapshot.phase === 'pending' && !snapshot.localPending) {
         clear('Connection interrupted. Connect again.')
-      }
-    })
-    window.webContents.on('did-frame-navigate', (_event, _url, _code, _status, mainFrame) => {
-      if (mainFrame) {
-        record.active = true
       }
     })
     const contentsId = window.webContents.id
@@ -106,8 +100,10 @@ export function createConnectionSession(deps: Dependencies) {
     })
   }
 
-  function read(event: IpcMainEvent): SessionDocument {
-    const record = authorize(event)
+  // Only windows this process attached share the session; others, such as overlays, have none.
+  function read(event: IpcMainEvent): SessionDocument | null {
+    const record = windows.get(trustedWindow(event))
+    if (!record) return null
     record.frame = event.senderFrame ?? undefined
     return { document: record.document, owner: record.window === owner, snapshot }
   }
@@ -116,7 +112,7 @@ export function createConnectionSession(deps: Dependencies) {
     if (request.operation === 'reject') {
       authorize(event, request.document)
       if (request.revision === snapshot.revision && snapshot.phase === 'connected') {
-        clear('Backend device access was rejected')
+        clear('Backend authentication was rejected')
       }
       return snapshot
     }
@@ -127,6 +123,9 @@ export function createConnectionSession(deps: Dependencies) {
     if (request.operation === 'begin') {
       if (!validBackendOrigin(request.url)) {
         throw new Error('Invalid backend origin')
+      }
+      if (deps.localEnabled === false && request.url === LOCAL_URL) {
+        throw new Error('Local backend is disabled for this build')
       }
       if (!(snapshot.localPending && request.url === LOCAL_URL)) {
         localGeneration += 1
@@ -198,6 +197,9 @@ export function createConnectionSession(deps: Dependencies) {
 
   async function local(event: IpcMainInvokeEvent, document: number, revision: number): Promise<LocalSession> {
     authorizeOwner(event, document)
+    if (deps.localEnabled === false) {
+      throw new Error('Local backend is disabled for this build')
+    }
     if (snapshot.url !== LOCAL_URL || snapshot.revision !== revision || snapshot.phase !== 'pending') {
       throw new Error('Local startup was cancelled')
     }

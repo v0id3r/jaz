@@ -3,8 +3,8 @@ package jazagent
 import (
 	"testing"
 
-	"github.com/wins/jaz/backend/internal/storage"
-	sqlitestore "github.com/wins/jaz/backend/internal/storage/sqlite"
+	"github.com/gluonfield/jaz/backend/internal/storage"
+	sqlitestore "github.com/gluonfield/jaz/backend/internal/storage/sqlite"
 )
 
 func TestNativeRequestRequiresExplicitHumanAuthorship(t *testing.T) {
@@ -18,7 +18,7 @@ func TestNativeRequestRequiresExplicitHumanAuthorship(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := BuildRequest(t.Context(), store, nil, Request{Session: session, Message: "continue", AppendUser: true, FromUser: human}); err != nil {
+		if _, err := BuildRequest(t.Context(), store, nil, Request{Session: session, Message: "continue", FromUser: human}); err != nil {
 			t.Fatal(err)
 		}
 		last, err := store.LastUserMessageAt()
