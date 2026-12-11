@@ -422,3 +422,47 @@ func newStore(t *testing.T) *sqlitestore.Store {
 	t.Cleanup(func() { _ = store.Close() })
 	return store
 }
+
+func TestDreamQueuesChangedDailyPagesUntilAcknowledged(t *testing.T) {
+	store := newStore(t)
+	if _, err := jazsettings.SaveMemorySettings(store, jazsettings.MemorySettings{Enabled: true, Agent: acp.AgentCodex}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	daily := filepath.Join(root, "daily")
+	if err := os.MkdirAll(daily, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	earlier := time.Now().Add(-time.Hour)
+	for _, name := range []string{"2026-12-09.md", "2026-12-10.md"} {
+		file := filepath.Join(daily, name)
+		if err := os.WriteFile(file, []byte("- entry\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, earlier, earlier); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager := &fakeManager{job: acp.Job{State: acp.StateIdle}}
+	runner := New(store, manager, sourcequeue.New(root))
+	run := func(want []string, receipt string) {
+		t.Helper()
+		manager.finish = func() {
+			if got := workerSources(t, manager); !slices.Equal(got, want) {
+				t.Fatalf("worker sources = %v, want %v", got, want)
+			}
+			finishDream(t, manager, receipt, true)
+		}
+		if _, err := runner.RunDream(t.Context(), jazmem.DreamRequest{Root: root}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run([]string{"daily/2026-12-09.md", "daily/2026-12-10.md"}, `["daily/2026-12-09.md"]`)
+	run([]string{"daily/2026-12-10.md"}, `["daily/2026-12-10.md"]`)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(daily, "2026-12-09.md"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	run([]string{"daily/2026-12-09.md"}, `["daily/2026-12-09.md"]`)
+}

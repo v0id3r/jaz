@@ -55,6 +55,11 @@ func (r *Runner) RunDream(ctx context.Context, req jazmem.DreamRequest) (report 
 	} else if err != nil {
 		return jazmem.DreamReport{}, err
 	}
+	start := time.Now()
+	cursor := filepath.Join(req.Root, ".state", "daily-cursor")
+	if err := queueChangedDaily(ctx, r.Queue, req.Root, cursor); err != nil {
+		return jazmem.DreamReport{}, err
+	}
 	sources, err := r.Queue.Reserve(ctx, math.MaxInt)
 	if err != nil {
 		return jazmem.DreamReport{}, err
@@ -145,6 +150,9 @@ func (r *Runner) RunDream(ctx context.Context, req jazmem.DreamRequest) (report 
 		return jazmem.DreamReport{}, err
 	}
 	sources = nil
+	if err := os.WriteFile(cursor, []byte(start.UTC().Format(time.RFC3339Nano)), 0o644); err != nil {
+		return jazmem.DreamReport{}, err
+	}
 	var warnings []string
 	if len(pending) > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d source pages remain for the next consolidation", len(pending)))

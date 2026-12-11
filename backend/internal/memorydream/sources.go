@@ -1,9 +1,14 @@
 package memorydream
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/gluonfield/jaz/backend/internal/sourcequeue"
 )
@@ -49,4 +54,32 @@ func readReceipt(file string, sources []sourcequeue.Source) ([]sourcequeue.Sourc
 		}
 	}
 	return completed, pending, nil
+}
+
+// queueChangedDaily queues daily pages modified after the cursor, the start of
+// the last completed run; the receipt then carries unread pages forward.
+func queueChangedDaily(ctx context.Context, queue *sourcequeue.Queue, root, cursor string) error {
+	var since time.Time
+	data, err := os.ReadFile(cursor)
+	if err == nil {
+		if since, err = time.Parse(time.RFC3339Nano, string(data)); err != nil {
+			return fmt.Errorf("read daily cursor: %w", err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	pages, _ := filepath.Glob(filepath.Join(root, "daily", "*.md"))
+	for _, page := range pages {
+		info, err := os.Stat(page)
+		if err != nil {
+			return err
+		}
+		if !info.ModTime().After(since) {
+			continue
+		}
+		if err := queue.MarkPendingSource(ctx, sourcequeue.Source{Path: "daily/" + filepath.Base(page), PendingAt: info.ModTime()}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
