@@ -62,19 +62,17 @@ function withLocalChildState(items: SessionListItem[]): SessionListItem[] {
   }))
 }
 
-// Chats group by their project; a child follows its parent, which comes first.
+// Chats group by their project; a child follows its parent.
 function sessionsByProject(items: SessionListItem[], projects: Project[], keepEmpty: boolean) {
   const groups = new Map<string, SessionProjectGroup>(projects.map((project) => [
     project.id,
     { key: project.id, label: project.name, items: [], project },
   ]))
-  const keys = new Map<string, string>()
+  const byID = new Map(items.map((item) => [item.session.id, item]))
   const ungrouped: SessionListItem[] = []
   for (const item of items) {
-    const parent = item.child && item.session.parent_id ? keys.get(item.session.parent_id) : undefined
-    const key = parent ?? item.session.space_id ?? ''
-    keys.set(item.session.id, key)
-    const group = groups.get(key)
+    const parent = item.child && item.session.parent_id ? byID.get(item.session.parent_id) : undefined
+    const group = groups.get((parent ?? item).session.space_id ?? '')
     if (group) group.items.push(item)
     else ungrouped.push(item)
   }
