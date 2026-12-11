@@ -53,16 +53,17 @@ describe('sidebar session organization', () => {
     ])
   })
 
-  test('files a thread and its children under the project named by the parent space_id', () => {
+  test('files a thread and all its descendants under the project named by the root space_id', () => {
     const { groups, ungrouped } = sidebarSessionSections([
       session('parent', { space: BETA.id }),
       session('child', { space: ALPHA.id, parent: 'parent' }),
+      session('grandchild', { parent: 'child' }),
       { ...session('folder-only'), runtime_ref: { project_path: '/alpha', cwd: '/alpha' } },
     ], { projects: [ALPHA, BETA] })
 
     expect(groups.map((group) => [group.key, group.items.map(({ session, child }) => [session.id, child])])).toEqual([
       [ALPHA.id, []],
-      [BETA.id, [['parent', false], ['child', true]]],
+      [BETA.id, [['parent', false], ['child', true], ['grandchild', true]]],
     ])
     expect(ungrouped.map((item) => item.session.id)).toEqual(['folder-only'])
   })
