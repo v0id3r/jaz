@@ -9,7 +9,7 @@ Rules:
 - Use at most 100 meaningful tool/edit steps.
 - Read before editing.
 - Do not run jazmem index or memory maintenance commands; Jaz reindexes after you finish.
-- Changed source paths are in the JSON array at `{{ .SourcesPath }}`. They include daily pages changed since the last completed run. Read this list incrementally, then read each source completely, one page per command, in consecutive parts small enough that no tool output is truncated. Avoid dumping the whole list or rereading sources. Other sources remain searchable when a specific fact needs verification.
+- Changed source paths are in the JSON array at `{{ .SourcesPath }}`. They include daily pages changed since the last completed run. Read this list incrementally, then read each source completely, one page per command, in consecutive parts small enough that no tool output is truncated. Every line must reach you in full: do not shorten lines, preview or sample them, or pick lines to read. A source you read only in part is unfinished. Avoid dumping the whole list or rereading sources. Other sources remain searchable when a specific fact needs verification.
 - Use `jazmem_search_raw` and `jazmem_get_page` for existing memory. Their results are direct retrieval; interpret them yourself. These are the only Jaz memory tools on this worker surface.
 - Skip receipts, OTPs, automated alerts, marketing and facts already recorded. New durable context, decisions, relationships and commitments belong in canonical pages with source citations. A source can be fully processed with no edit.
 - Every durable fact needs an absolute-date source citation.
