@@ -176,7 +176,8 @@ INSERT INTO threads (
   unread,
   goal,
   turn,
-  workspace_id
+  workspace_id,
+  space_id
 ) VALUES (
   sqlc.arg(id),
   sqlc.arg(slug),
@@ -219,7 +220,8 @@ INSERT INTO threads (
   sqlc.arg(unread),
   sqlc.arg(goal),
   sqlc.arg(turn),
-  sqlc.arg(workspace_id)
+  sqlc.arg(workspace_id),
+  sqlc.narg(space_id)
 )
 ON CONFLICT(id) DO UPDATE SET
   slug = excluded.slug,
@@ -297,6 +299,16 @@ WHERE id = sqlc.arg(id) OR parent_id = sqlc.arg(id);
 UPDATE threads
 SET space_id = sqlc.narg(space_id)
 WHERE id = sqlc.arg(id);
+
+-- name: ListThreadSpaceTree :many
+-- A thread and the descendants that share its project.
+WITH RECURSIVE tree(id) AS (
+  SELECT threads.id FROM threads WHERE threads.id = sqlc.arg(id)
+  UNION
+  SELECT threads.id FROM threads JOIN tree ON threads.parent_id = tree.id
+  WHERE threads.space_id IS (SELECT root.space_id FROM threads root WHERE root.id = sqlc.arg(id))
+)
+SELECT tree.id FROM tree;
 
 -- name: UpdateSessionTitle :exec
 UPDATE threads

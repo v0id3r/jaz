@@ -17,8 +17,7 @@ VALUES (?, ?, ?, ?, ?);
 -- name: PatchThread :execrows
 UPDATE threads SET
   title = COALESCE(sqlc.narg(title), title),
-  manual_title = CASE WHEN sqlc.narg(title) IS NULL THEN manual_title ELSE 1 END,
-  space_id = CASE WHEN sqlc.narg(space_id) IS NULL THEN space_id ELSE NULLIF(sqlc.narg(space_id), '') END
+  manual_title = CASE WHEN sqlc.narg(title) IS NULL THEN manual_title ELSE 1 END
 WHERE id = sqlc.arg(id);
 
 -- name: DetachThreadChildren :exec

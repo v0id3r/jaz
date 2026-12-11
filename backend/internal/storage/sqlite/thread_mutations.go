@@ -12,22 +12,27 @@ import (
 func (s *Store) PatchThread(id string, title, spaceID *string) (storage.Session, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	params := threaddb.PatchThreadParams{ID: id, SpaceID: spaceID}
+	params := threaddb.PatchThreadParams{ID: id}
 	if title != nil {
 		params.Title = sql.NullString{String: *title, Valid: true}
 	}
-	rows, err := threaddb.New(s.db).PatchThread(context.Background(), params)
+	changed, err := s.threadTx(func(q *threaddb.Queries) ([]string, error) {
+		rows, err := q.PatchThread(context.Background(), params)
+		switch {
+		case err != nil:
+			return nil, err
+		case rows == 0:
+			return nil, storage.ErrSessionNotFound
+		case spaceID == nil:
+			return []string{id}, nil
+		}
+		return setThreadTreeSpace(q, id, *spaceID)
+	})
 	if err != nil {
 		return storage.Session{}, err
 	}
-	if rows == 0 {
-		return storage.Session{}, storage.ErrSessionNotFound
-	}
-	session, err := s.loadSession(id)
-	if err == nil {
-		s.mirrorSession(session)
-	}
-	return session, err
+	s.mirrorSessions(changed)
+	return s.loadSession(id)
 }
 
 func (s *Store) DeleteThread(id string) error {

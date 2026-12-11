@@ -158,19 +158,17 @@ func (q *Queries) PatchLocalThreadUserState(ctx context.Context, arg PatchLocalT
 const patchThread = `-- name: PatchThread :execrows
 UPDATE threads SET
   title = COALESCE(?1, title),
-  manual_title = CASE WHEN ?1 IS NULL THEN manual_title ELSE 1 END,
-  space_id = CASE WHEN ?2 IS NULL THEN space_id ELSE NULLIF(?2, '') END
-WHERE id = ?3
+  manual_title = CASE WHEN ?1 IS NULL THEN manual_title ELSE 1 END
+WHERE id = ?2
 `
 
 type PatchThreadParams struct {
-	Title   sql.NullString `json:"title"`
-	SpaceID interface{}    `json:"space_id"`
-	ID      string         `json:"id"`
+	Title sql.NullString `json:"title"`
+	ID    string         `json:"id"`
 }
 
 func (q *Queries) PatchThread(ctx context.Context, arg PatchThreadParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, patchThread, arg.Title, arg.SpaceID, arg.ID)
+	result, err := q.db.ExecContext(ctx, patchThread, arg.Title, arg.ID)
 	if err != nil {
 		return 0, err
 	}

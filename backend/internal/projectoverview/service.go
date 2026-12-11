@@ -128,15 +128,10 @@ func (s *Service) members(p projects.Project) ([]storage.Session, error) {
 		}
 		all = append(all, sessions...)
 	}
-	spaces := make(map[string]string, len(all))
-	for _, session := range all {
-		spaces[session.ID] = session.SpaceID
-	}
 	coordinator := p.CoordinatorBotID
 	var out []storage.Session
 	for _, session := range all {
 		in := session.SpaceID == p.ID ||
-			session.SpaceID == "" && session.ParentID != "" && spaces[session.ParentID] == p.ID ||
 			session.SpaceID == "" && coordinator != "" && session.Owner() == coordinator
 		if in && session.ID != coordinator {
 			out = append(out, session)

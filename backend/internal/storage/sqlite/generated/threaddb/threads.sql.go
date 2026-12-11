@@ -803,6 +803,40 @@ func (q *Queries) ListSessions(ctx context.Context, arg ListSessionsParams) ([]L
 	return items, nil
 }
 
+const listThreadSpaceTree = `-- name: ListThreadSpaceTree :many
+WITH RECURSIVE tree(id) AS (
+  SELECT threads.id FROM threads WHERE threads.id = ?1
+  UNION
+  SELECT threads.id FROM threads JOIN tree ON threads.parent_id = tree.id
+  WHERE threads.space_id IS (SELECT root.space_id FROM threads root WHERE root.id = ?1)
+)
+SELECT tree.id FROM tree
+`
+
+// A thread and the descendants that share its project.
+func (q *Queries) ListThreadSpaceTree(ctx context.Context, id string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listThreadSpaceTree, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const loadTranscriptSessions = `-- name: LoadTranscriptSessions :many
 SELECT
   id,
@@ -1361,7 +1395,8 @@ INSERT INTO threads (
   unread,
   goal,
   turn,
-  workspace_id
+  workspace_id,
+  space_id
 ) VALUES (
   ?1,
   ?2,
@@ -1404,7 +1439,8 @@ INSERT INTO threads (
   ?39,
   ?40,
   ?41,
-  ?42
+  ?42,
+  ?43
 )
 ON CONFLICT(id) DO UPDATE SET
   slug = excluded.slug,
@@ -1492,6 +1528,7 @@ type UpsertSessionParams struct {
 	Goal                     string         `json:"goal"`
 	Turn                     string         `json:"turn"`
 	WorkspaceID              string         `json:"workspace_id"`
+	SpaceID                  sql.NullString `json:"space_id"`
 }
 
 func (q *Queries) UpsertSession(ctx context.Context, arg UpsertSessionParams) error {
@@ -1538,6 +1575,7 @@ func (q *Queries) UpsertSession(ctx context.Context, arg UpsertSessionParams) er
 		arg.Goal,
 		arg.Turn,
 		arg.WorkspaceID,
+		arg.SpaceID,
 	)
 	return err
 }

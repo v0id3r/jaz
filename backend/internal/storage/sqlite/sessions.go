@@ -57,6 +57,11 @@ func (s *Store) newSessionLocked(input storage.CreateSession) (storage.Session, 
 	if session.Slug == "" {
 		session.Slug = defaultSlug(session)
 	}
+	if input.ParentID != "" {
+		if parent, err := s.loadSession(input.ParentID); err == nil {
+			session.SpaceID = parent.SpaceID
+		}
+	}
 	var err error
 	session.Slug, err = s.uniqueSlugLocked(session.Slug, "")
 	return session, err
@@ -188,18 +193,53 @@ func (s *Store) SetPinned(id string, pinned bool) error {
 
 func (s *Store) SetThreadSpace(id, spaceID string) error {
 	s.writeMu.Lock()
-	err := threaddb.New(s.db).SetThreadSpace(context.Background(), threaddb.SetThreadSpaceParams{
-		SpaceID: nullDBString(spaceID),
-		ID:      id,
+	moved, err := s.threadTx(func(q *threaddb.Queries) ([]string, error) {
+		return setThreadTreeSpace(q, id, spaceID)
 	})
 	s.writeMu.Unlock()
 	if err != nil {
 		return err
 	}
-	if current, err := s.LoadSession(id); err == nil {
-		s.mirrorSession(current)
-	}
+	s.mirrorSessions(moved)
 	return nil
+}
+
+// threadTx runs change in one transaction and returns the threads it changed.
+func (s *Store) threadTx(change func(*threaddb.Queries) ([]string, error)) ([]string, error) {
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	changed, err := change(threaddb.New(tx))
+	if err != nil {
+		return nil, err
+	}
+	return changed, tx.Commit()
+}
+
+// setThreadTreeSpace files a thread in spaceID together with the descendants
+// that share its project.
+func setThreadTreeSpace(q *threaddb.Queries, id, spaceID string) ([]string, error) {
+	ctx := context.Background()
+	tree, err := q.ListThreadSpaceTree(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, thread := range tree {
+		if err := q.SetThreadSpace(ctx, threaddb.SetThreadSpaceParams{SpaceID: nullDBString(spaceID), ID: thread}); err != nil {
+			return nil, err
+		}
+	}
+	return tree, nil
+}
+
+func (s *Store) mirrorSessions(ids []string) {
+	for _, id := range ids {
+		if current, err := s.LoadSession(id); err == nil {
+			s.mirrorSession(current)
+		}
+	}
 }
 
 func (s *Store) UpdateSessionTitle(id, title string) error {
@@ -580,6 +620,7 @@ func insertSession(db threaddb.DBTX, session storage.Session) error {
 		Goal:                     goalState,
 		Turn:                     sessionTurnJSON(session.Turn),
 		WorkspaceID:              firstNonEmpty(session.WorkspaceID, storage.LocalWorkspaceID),
+		SpaceID:                  nullDBString(session.SpaceID),
 	})
 }
 

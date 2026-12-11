@@ -46,6 +46,8 @@ type Querier interface {
 	ListRunningBotChildren(ctx context.Context, arg ListRunningBotChildrenParams) ([]ListRunningBotChildrenRow, error)
 	ListSessionSubtree(ctx context.Context, id string) ([]string, error)
 	ListSessions(ctx context.Context, arg ListSessionsParams) ([]ListSessionsRow, error)
+	// A thread and the descendants that share its project.
+	ListThreadSpaceTree(ctx context.Context, id string) ([]string, error)
 	// A thread's own children are the threads it started: unsourced ones, or a
 	// bot's work started by a thread other than the bot. A bot's own subtasks,
 	// routine runs and memory searches are not.
