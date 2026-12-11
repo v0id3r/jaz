@@ -378,41 +378,40 @@ function ProjectSessionList({
   reorderEnabled: boolean
   shortcutByID: Map<string, number>
 }) {
-  const groups = blocks.filter((block) => block.kind === 'project')
-  const ungrouped = blocks.find((block) => block.kind === 'ungrouped')
+  // Blocks keep their sorted place, so Activity can lift Recents above projects;
+  // archived projects follow the last project.
+  const lastProject = blocks.findLastIndex((block) => block.kind === 'project')
+  const archivedProjects = <ArchivedProjects key="archived" projects={archived} />
   return (
-    <div className="flex flex-col gap-px">
-      {groups.length ? (
-        <Reorder.Group
-          as="div"
-          axis="y"
-          values={groups.map((block) => block.key)}
-          onReorder={onReorder}
-          className="flex flex-col gap-px"
-        >
-          {groups.map((block) => (
-            <ProjectGroup
-              key={block.key}
-              block={block}
-              onToggle={() => onToggle(block.group.key)}
-              onShowMore={() => onExpand(block.group.key)}
-              onReorderEnd={onReorderEnd}
-              reorderEnabled={reorderEnabled}
-              shortcutByID={shortcutByID}
-            />
-          ))}
-        </Reorder.Group>
-      ) : null}
-      <ArchivedProjects projects={archived} />
-      {ungrouped ? (
+    <Reorder.Group
+      as="div"
+      axis="y"
+      values={blocks.flatMap((block) => block.kind === 'project' ? [block.key] : [])}
+      onReorder={onReorder}
+      className="flex flex-col gap-px"
+    >
+      {lastProject < 0 ? archivedProjects : null}
+      {blocks.map((block, index) => block.kind === 'project' ? [
+        <ProjectGroup
+          key={block.key}
+          block={block}
+          onToggle={() => onToggle(block.group.key)}
+          onShowMore={() => onExpand(block.group.key)}
+          onReorderEnd={onReorderEnd}
+          reorderEnabled={reorderEnabled}
+          shortcutByID={shortcutByID}
+        />,
+        index === lastProject ? archivedProjects : null,
+      ] : (
         <UngroupedSessions
-          block={ungrouped}
+          key={block.key}
+          block={block}
           onToggle={() => onToggle(UNGROUPED_BLOCK_KEY)}
           onShowMore={onExpandUngrouped}
           shortcutByID={shortcutByID}
         />
-      ) : null}
-    </div>
+      ))}
+    </Reorder.Group>
   )
 }
 
