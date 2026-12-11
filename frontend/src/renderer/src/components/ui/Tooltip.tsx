@@ -36,7 +36,8 @@ function read(anchor: HTMLElement, pointerX: number | undefined, instant: boolea
 // title is parked in `data-tooltip`, which keeps the browser's own slow
 // tooltip from following; it returns when the pointer leaves. A title that
 // repeats text already fully visible shows nothing. Moving on to another
-// control within WARM ms skips the delay and the animation.
+// control within WARM ms skips the delay and the animation. Hover never
+// happens on touch screens, so hints marked `data-tooltip-tap` open on tap.
 export function TooltipLayer() {
   const [tip, setTip] = useState<Tip | null>(null)
 
@@ -105,7 +106,19 @@ export function TooltipLayer() {
     on('scroll', (event) => {
       if (anchor && (event.target as Node).contains(anchor)) hide()
     })
-    on('pointerdown', hide)
+    // A tap on a `data-tooltip-tap` hint toggles its tooltip; the next tap
+    // anywhere closes it again through pointerdown.
+    let pressedOpen: HTMLElement | null = null
+    on('pointerdown', () => {
+      pressedOpen = shown?.anchor ?? null
+      hide()
+    })
+    on('click', (event) => {
+      const el = (event.target as Element).closest<HTMLElement>('[data-tooltip-tap]')
+      const wasOpen = el === pressedOpen
+      pressedOpen = null
+      if (el && !wasOpen) enter(el)
+    })
     on('keydown', hide)
     return () => {
       listeners.abort()

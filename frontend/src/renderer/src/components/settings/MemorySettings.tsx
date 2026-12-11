@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { HelpCircle, RefreshCcw, Sparkles } from 'lucide-react'
+import { RefreshCcw, Sparkles } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { MarkdownEditor } from '@/components/agent/MarkdownEditor'
 import { VersionedMarkdownEditor } from '@/components/agent/VersionedMarkdownEditor'
 import { FileTabs } from './FileTabs'
 import { SettingsCard } from './SettingsCard'
 import { Button } from '@/components/ui/Button'
+import { HelpHint } from '@/components/ui/HelpHint'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { Select } from '@/components/ui/Select'
 import { Skeleton } from '@/components/ui/Skeleton'
@@ -529,7 +530,7 @@ function MemorySettingsRow({
       <div className="min-w-0">
         <div className="flex items-center gap-1.5">
           <p className="text-[13px] font-medium text-ink">{title}</p>
-          <HelpTooltip text={explanation} />
+          <HelpHint text={explanation} />
         </div>
         <p className="mt-0.5 text-[12px] text-ink-3">{description}</p>
       </div>
@@ -544,26 +545,6 @@ function SectionHeader({ title, description }: { title: string; description?: st
       <p className="text-sm font-medium text-ink">{title}</p>
       {description ? <p className="mt-0.5 text-[13px] text-ink-2">{description}</p> : null}
     </div>
-  )
-}
-
-function HelpTooltip({ text }: { text: string }) {
-  return (
-    <span className="group relative inline-flex">
-      <button
-        type="button"
-        className="grid size-6 place-items-center rounded-full text-ink-3 outline-none transition-colors duration-150 hover:text-ink focus-visible:text-ink"
-      >
-        <HelpCircle size={12} aria-hidden />
-        <span className="sr-only">{text}</span>
-      </button>
-      <span
-        role="tooltip"
-        className="pointer-events-none absolute bottom-full left-1/2 z-tooltip mb-1.5 hidden w-[260px] -translate-x-1/2 rounded-[8px] bg-ink px-3 py-2 text-left text-[12px] leading-relaxed text-bg shadow-[0_8px_30px_rgba(0,0,0,0.22)] group-hover:block group-focus-within:block"
-      >
-        {text}
-      </span>
-    </span>
   )
 }
 
@@ -584,7 +565,7 @@ function SourceQueueStatus({
         <div className="min-w-0">
           <span className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
             {label}
-            <HelpTooltip text={detail} />
+            <HelpHint text={detail} />
           </span>
         </div>
         <StatusPill tone={queue.error ? 'warn' : active ? 'ok' : 'idle'}>{status}</StatusPill>
@@ -606,7 +587,7 @@ function MemoryTaskRow({ task }: { task: KnownMemoryTask }) {
       <div className="min-w-0">
         <span className="flex items-center gap-1.5 text-[13px] text-ink">
           {copy.label}
-          <HelpTooltip text={copy.description} />
+          <HelpHint text={copy.description} />
         </span>
         {task.error ? (
           <p className="truncate text-[12px] text-danger" title={task.error}>
@@ -644,7 +625,7 @@ function MaintenanceAction({
       <div className="min-w-0">
         <span className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
           {title}
-          <HelpTooltip text={explanation} />
+          <HelpHint text={explanation} />
         </span>
         <p className="mt-0.5 text-[12px] text-ink-3">{description}</p>
       </div>

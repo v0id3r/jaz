@@ -1,13 +1,10 @@
 import { Info, Pencil } from 'lucide-react'
 import { useState, type ReactNode, type TextareaHTMLAttributes } from 'react'
 import { Collapse } from '@/components/ui/Collapse'
+import { HelpHint } from '@/components/ui/HelpHint'
 
 export function InfoHint({ text }: { text: string }) {
-  return (
-    <span title={text} className="grid shrink-0 place-items-center text-ink-3">
-      <Info size={13} aria-label={text} />
-    </span>
-  )
+  return <HelpHint text={text} icon={Info} size={13} />
 }
 
 export function Section({ title, info, action, children }: {
