@@ -52,6 +52,7 @@ export function openCanonicalThreadEvents(
 ): () => void {
   let lastSeq = afterSeq
   let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   const controller = new AbortController()
   const signal = apiWorkspaceSignal(controller.signal)
 
@@ -75,9 +76,9 @@ export function openCanonicalThreadEvents(
         }
         throw new Error(`Thread event stream failed (${response.status})`)
       }
-      if (signal.aborted) return
+      reader = response.body.getReader()
+      if (signal.aborted) return void reader.cancel().catch(() => {})
       onConnection?.(true)
-      const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
       for (;;) {
@@ -109,6 +110,9 @@ export function openCanonicalThreadEvents(
     if (controller.signal.aborted) return
     clearTimeout(retryTimer)
     controller.abort()
+    // WebKit keeps the connection of an aborted fetch open while its body is
+    // being read; cancelling the reader is what releases it.
+    void reader?.cancel().catch(() => {})
   }
 
   if (!signal.aborted) {
